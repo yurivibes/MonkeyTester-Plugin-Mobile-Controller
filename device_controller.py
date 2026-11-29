@@ -538,10 +538,39 @@ def parse_devicectl_devices(output):
     return udids
 
 
+def parse_devicectl_names(output):
+    """udid -> {"name", "model"} from the `devicectl list devices` table.
+
+    The columns are aligned under the header, so the header's column starts
+    cut each row: the name (it may contain spaces) ends where `Hostname`
+    starts, the model sits between `Model` and `Reality`.
+    """
+    lines = (output or "").splitlines()
+    header = next((ln for ln in lines if "Identifier" in ln and "Model" in ln), None)
+    if header is None:
+        return {}
+    host_at, model_at = header.find("Hostname"), header.find("Model")
+    reality_at = header.find("Reality")
+    info = {}
+    for line in lines:
+        parts = line.split()
+        if "(UDID)" not in parts:
+            continue
+        udid = parts[parts.index("(UDID)") - 1]
+        name = line[:host_at].strip() if host_at > 0 else ""
+        model = (line[model_at:reality_at] if reality_at > model_at else line[model_at:]).strip()
+        info[udid] = {"name": name or None, "model": model or None}
+    return info
+
+
+_ios_names = {}  # udid -> {"name", "model"} from the last devicectl listing
+
+
 def list_devices():
     rc, out, err = devicectl("list", "devices", timeout=20)
     if rc != 0:
         return [], f"devicectl list failed: {err[:200]}"
+    _ios_names.update(parse_devicectl_names(out))
     return parse_devicectl_devices(out), None
 
 
@@ -864,8 +893,9 @@ def device_list(udids, android, virtual=(), hidden=()):
     simulators and AVDs."""
     def adb_kind(serial):
         return "emulator" if virtual_devices.EMULATOR_SERIAL.fullmatch(serial) else "physical"
-    return ([{"id": u, "platform": "ios", "kind": "physical", "model": None,
-              "name": None, "state": "available"} for u in udids]
+    return ([{"id": u, "platform": "ios", "kind": "physical",
+              "model": _ios_names.get(u, {}).get("model"),
+              "name": _ios_names.get(u, {}).get("name"), "state": "available"} for u in udids]
             + [{"id": s, "platform": "android", "kind": adb_kind(s),
                 "model": android_model(s), "name": None, "state": "available"}
                for s in android if s not in hidden]
