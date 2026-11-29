@@ -61,8 +61,8 @@ class FakeAdb:
             raise RuntimeError(f"device '{serial}' not found")
         if args == ("emu", "avd", "name"):
             return f"{self.running[serial]}\r\nOK"
-        if args == ("shell", "getprop", "sys.boot_completed"):
-            return "1"
+        if args == ("shell", vd.EMULATOR_READY_CHECK):
+            return "READY"
         if args == ("emu", "kill"):
             self.running.pop(serial)
             self.on_kill()  # the real console kill ends the emulator process

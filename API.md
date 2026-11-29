@@ -3,7 +3,10 @@
 This contract is the only coupling between MonkeyTester and this service. Change
 `API_VERSION` in `device_controller.py` when you break it.
 
-Device ids are iPhone UDIDs or adb serials (`R58N123`, `IP:PORT`). Coordinates are
+Device ids are iPhone UDIDs, adb serials (`R58N123`, `IP:PORT`), iOS simulator UDIDs or
+`avd-<AVD name>` for an Android emulator. A simulator or emulator id stays the same whether it is
+running or not; any device route boots it first if it is shut down (see
+"Simulators and emulators" below). Coordinates are
 always device pixels. If `CONTROLLER_TOKEN` is set, every request except `GET /health`
 must send it as `X-Controller-Token`. The token is mandatory whenever the service listens beyond
 loopback, which it does by default (see SECURITY.md).
@@ -20,10 +23,10 @@ Branch on `code`. `message` is for people and can change.
 
 | Status | Codes | Meaning |
 |---|---|---|
-| 400 | `invalid_request`, `unknown_action`, `invalid_app` | The request is wrong. Retrying won't help |
+| 400 | `invalid_request`, `unknown_action`, `invalid_app`, `not_virtual` | The request is wrong. Retrying won't help |
 | 401 | `unauthorized` | Missing or wrong token |
 | 404 | `not_found`, `recording_not_found`, `stream_unsupported` | No such route or recording, or the device can't do this |
-| 409 | `device_locked` | The device's state prevents this right now |
+| 409 | `device_locked`, `capacity_exceeded` | The device's state prevents this right now, or booting one more simulator/emulator would pass `VIRTUAL_MAX_BOOTED` |
 | 411 | `length_required` | An upload without `Content-Length`, or any chunked body |
 | 413 | `body_too_large` | JSON over 1 MiB, an app over `CONTROLLER_MAX_UPLOAD_MB` (default 2048 MiB), or an archive that unpacks to more than 4× that |
 | 502 | `device_error`, `install_failed`, `uninstall_failed` | The device or its tooling failed |
@@ -32,20 +35,41 @@ Branch on `code`. `message` is for people and can change.
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /health` | `{ok, service, api_version, appium, adb, recordings, docs?}`. Needs no token, doesn't touch any device, and answers quickly, so use it for readiness checks. `docs` is `"/docs"` when README.md is readable, and is omitted otherwise |
+| `GET /health` | `{ok, service, api_version, appium, adb, simctl, emulator, recordings, docs?}`. `simctl` and `emulator` say whether those tools are installed. Needs no token, doesn't touch any device, and answers quickly, so use it for readiness checks. `docs` is `"/docs"` when README.md is readable, and is omitted otherwise |
 | `GET /docs` | README.md rendered as a self-contained HTML page (`text/html; charset=utf-8`, strict `Content-Security-Policy`, `Cache-Control: no-store`). Needs the token like every other route. 404 `not_found` if README.md can't be read. The MonkeyTester viewer shows it via its `/plugins/docs/<name>` link |
-| `GET /devices` | `{devices: [{id, platform, model}], errors: {ios?, android?}}`. Always 200: one platform failing leaves the other listed, with the reason in `errors`. `model` is `null` on iOS |
+| `GET /devices` | `{devices: [{id, platform, kind, model, name, state}], errors: {ios?, android?, simulators?, emulators?}}`. Always 200: one platform failing leaves the other listed, with the reason in `errors`. `kind` is `physical`, `simulator` or `emulator`. `state` is `available` for a phone and `shutdown`, `booting` or `booted` for a simulator/emulator. `model` is `null` on a physical iPhone; `name` is the simulator/AVD name, `null` on phones |
 | `GET /devices/events` | Device list changes, see below |
 | `GET /devices/<id>/frame` | One PNG screenshot |
 | `GET /devices/<id>/screen` | `{width, height, scale}`. `width`/`height` in device pixels; `scale` is pixels per point (iOS, from `mobile: deviceScreenInfo`) or per dp (Android, `wm density` / 160, the override density when one is set) |
 | `GET /devices/<id>/elements` | Layout of the current screen, see below |
 | `GET /devices/<id>/stream` | Live MJPEG, `multipart/x-mixed-replace; boundary=frame`. Android only; iOS returns `stream_unsupported`, so poll `frame` |
+| `POST /devices/<id>/boot` | Boots a simulator/emulator and returns `{ok}` once it is ready. 400 `not_virtual` for a phone |
+| `POST /devices/<id>/shutdown` | Shuts a simulator/emulator down (also one this service didn't boot). Returns `{ok}` |
 | `POST /devices/<id>/actions` | `{action, ...}`, see below. Returns `{ok, value}` |
 | `POST /devices/<id>/apps` | Raw `.ipa`, `.apk` or zip body installs it. Returns `{ok, platform}` |
 | `DELETE /devices/<id>/apps/<bundle_id>` | Uninstalls. Returns `{ok}` |
 | `POST /devices/<id>/recordings` | Body `{time_limit?, fps?, codec?}` starts recording and returns `{ok, token, replaced}`. `time_limit` applies to Android; `fps` and `codec` to iOS. One recording per device: starting one while an earlier recording on that device was never stopped (its run died) stops the earlier one first and lists its token in `replaced`; that video stays downloadable. Android records with `screenrecord` writing the MP4 on the phone (no length limit, idle stretches keep their real length), separately from the live stream, so the two can run at once |
 | `POST /recordings/<token>/stop` | Finishes it. Returns `{ok}`. Stopping twice is fine |
 | `GET /recordings/<token>/video` | The MP4, once stopped. Kept for 24 hours |
+
+## Simulators and emulators
+
+Every available iOS simulator (`xcrun simctl`, iOS runtimes only) and every Android AVD on the
+Mac is listed, running or not.
+
+- **Boot on demand.** Any device route (`frame`, `screen`, `elements`, `stream`, `actions`,
+  `apps`, `recordings`) on a shut-down simulator/emulator boots it first and answers once it is
+  ready, which takes from a few seconds (emulator snapshot) to a few minutes (first iOS session
+  builds WebDriverAgent). A malformed action is rejected before anything boots.
+- **Idle shutdown.** A simulator/emulator this service booted is shut down after
+  `VIRTUAL_IDLE_SHUTDOWN_SECS` (default 900) without requests. Never while a recording or stream
+  on it is open. One booted by someone else (Simulator.app, Android Studio) is left running.
+- **Limit.** At most `VIRTUAL_MAX_BOOTED` (default 3) run at once; one more boot is 409
+  `capacity_exceeded`.
+- **Emulator ids.** A running emulator is listed once, as `avd-<name>`. Its adb serial
+  (`emulator-5554`) also works as an id.
+- **Apps on a simulator** need a simulator build (`xcodebuild -sdk iphonesimulator`). A device
+  build is refused with 400 `invalid_app`.
 
 ## Elements
 

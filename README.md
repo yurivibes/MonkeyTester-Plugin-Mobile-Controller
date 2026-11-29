@@ -64,6 +64,19 @@ for the threat model and what is not covered.
 ## Devices
 
 - **iPhone:** connected by USB, trusted, unlocked and awake, with Developer Mode on.
+- **iOS simulators:** every available simulator in Xcode is listed and booted on first use. A
+  simulator runs an unsigned WebDriverAgent, so it needs none of the signing settings.
+- **Android emulators:** every AVD in `~/.android/avd` is listed and booted headless on first
+  use. Install the emulator and an arm64 system image, then create an AVD:
+
+  ```bash
+  sdkmanager --install emulator "system-images;android-36;google_apis;arm64-v8a"
+  avdmanager create avd -n MT_Pixel_9_API_36 -d pixel_9 \
+    -k "system-images;android-36;google_apis;arm64-v8a"
+  ```
+
+  Simulators and emulators this service booted are shut down after 15 idle minutes
+  (`VIRTUAL_IDLE_SHUTDOWN_SECS`); at most `VIRTUAL_MAX_BOOTED` (3) run at once.
 - **Android:** USB, or wireless debugging paired **with this Mac** (`adb pair`).
   Pairing is per host, so a pairing with another machine doesn't carry over. Paired
   phones advertised over mDNS are connected automatically every 30 s. Set

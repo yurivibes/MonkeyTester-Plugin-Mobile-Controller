@@ -7,9 +7,11 @@ tests or vision models. For setup, see [README.md](README.md). For the exact con
 ## Where it fits
 
 ```
-MonkeyTester viewer ──┐                       ┌── Appium :4723 + WDA ──► iPhone
+MonkeyTester viewer ──┐                       ┌── Appium :4723 + WDA ──► iPhone, iOS simulator
                       ├─ HTTP ─► controller ──┼── xcrun devicectl ─────► iPhone (list, install)
-MonkeyTester runner ──┘           :8090       └── adb + ffmpeg ────────► Android
+MonkeyTester runner ──┘           :8090       ├── xcrun simctl ────────► iOS simulator (list, boot, install)
+                                              ├── emulator ────────────► Android emulator (boot)
+                                              └── adb + ffmpeg ────────► Android phone + emulator
 ```
 
 Clients are the viewer and test runner in MonkeyTester. The API is the only coupling to them.
@@ -19,9 +21,12 @@ Clients are the viewer and test runner in MonkeyTester. The API is the only coup
 | File | Responsibility |
 |---|---|
 | `device_controller.py` | Startup checks, HTTP routes, validation, Appium sessions, adb and devicectl calls, recordings |
+| `virtual_devices.py` | iOS simulators and Android AVDs: listing, stable ids, boot on demand, idle shutdown |
 | `android_stream.py` | One shared `screenrecord | ffmpeg` capture per Android device, for streams and recordings |
 | `docs_page.py` | Renders README.md as the `GET /docs` HTML page. Shared verbatim by every MonkeyTester plugin; don't edit this copy |
 | `tests/fake_adb.py` | Stand-in for adb that serves real PNG and H.264 |
+| `tests/fake_simctl.py` | Stand-in for `xcrun simctl` that keeps simulator state in a JSON file |
+| `tests/test_virtual_devices.py` | Simulator/AVD listing, boot, idle shutdown, limits, and their HTTP routes |
 | `tests/test_security.py` | Bind/token rule, auth, validators, traversal, size limits, upload cleanup, `/docs` |
 | `tests/test_docs_page.py` | The shared README renderer (copied with `docs_page.py`) |
 
@@ -86,6 +91,12 @@ The server uses one thread per request.
   from a real screenshot, so it can't disagree with one.
 - **Recordings:** a failed start or stop still releases the device. Finished videos are deleted
   after 24 hours.
+- **Simulators and emulators:** each route maps the id first (`resolve_device`): an AVD id
+  becomes its emulator serial, and a shut-down simulator/emulator is booted, one boot per device
+  at a time. An emulator counts as ready only once `/sdcard` is writable and `screencap` works,
+  not at `sys.boot_completed`, because the first screenshot fails for a few seconds after that.
+  Shutting one down drops its Appium session and cached scale. The 30-second background thread
+  also shuts down idle ones this process booted, and process exit shuts them all down.
 - **Wireless Android:** a background thread reconnects configured and mDNS-advertised phones
   every 30 seconds.
 - **Shutdown:** SIGTERM and SIGINT stop the server and the Appium this process started. An Appium

@@ -29,6 +29,10 @@ EMULATOR_SERIAL = re.compile(r"emulator-(\d+)")
 FIRST_EMULATOR_PORT = 5554
 LAST_EMULATOR_PORT = 5682
 LIST_TTL_SECS = 2.0
+# Booted is not ready: right after sys.boot_completed, /sdcard and screencap
+# can still fail for a few seconds, so the first screenshot would 502.
+EMULATOR_READY_CHECK = ('[ "$(getprop sys.boot_completed)" = 1 ] && test -w /sdcard/ '
+                        '&& screencap -p > /dev/null && echo READY')
 
 
 class CapacityError(Exception):
@@ -342,8 +346,8 @@ class VirtualDevices:
                         raise RuntimeError(f"emulator {name} did not finish booting in "
                                            f"{self.boot_timeout}s; see {log_path}")
                     try:
-                        if self.adb(serial, "shell", "getprop", "sys.boot_completed",
-                                    timeout=10).strip() == "1":
+                        if self.adb(serial, "shell", EMULATOR_READY_CHECK,
+                                    timeout=20).strip() == "READY":
                             break
                     except Exception:
                         pass  # not on adb yet
