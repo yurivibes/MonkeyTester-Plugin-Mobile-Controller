@@ -24,6 +24,11 @@ sys.path.insert(0, str(ROOT))
 import android_stream
 import device_controller as controller
 
+# No real simulators or AVDs from the machine running the tests.
+_NO_AVDS = tempfile.mkdtemp(prefix="mt-no-avds-")
+controller._virtual.avd_home = _NO_AVDS
+controller._virtual.simctl = ["mt-test-no-simctl"]
+
 FAKE_ADB = str(ROOT / "tests" / "fake_adb.py")
 SERIAL = "10.0.0.9:5555"
 UDID = "00008030-ABCDEF"
@@ -301,8 +306,8 @@ class HttpSecurityTests(unittest.TestCase):
     def test_health_is_open_and_leaks_nothing(self):
         status, body = self.request("GET", "/health", token=None)
         self.assertEqual(status, 200)
-        self.assertEqual(set(body), {"ok", "service", "api_version", "appium", "adb", "recordings",
-                                     "docs"})
+        self.assertEqual(set(body), {"ok", "service", "api_version", "appium", "adb", "simctl",
+                                     "emulator", "recordings", "docs"})
         self.assertEqual(body["docs"], "/docs")
         text = json.dumps(body)
         for secret in (TOKEN, FAKE_ADB, controller.APPIUM_URL, SERIAL, UDID):

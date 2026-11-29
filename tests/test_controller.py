@@ -22,6 +22,11 @@ sys.path.insert(0, str(ROOT))
 import android_stream
 import device_controller as controller
 
+# No real simulators or AVDs from the machine running the tests.
+_NO_AVDS = tempfile.mkdtemp(prefix="mt-no-avds-")
+controller._virtual.avd_home = _NO_AVDS
+controller._virtual.simctl = ["mt-test-no-simctl"]
+
 FAKE_ADB = str(ROOT / "tests" / "fake_adb.py")
 SERIAL = "10.0.0.9:5555"
 
@@ -249,8 +254,10 @@ class ServiceTests(unittest.TestCase):
     def test_devices_lists_both_platforms(self):
         body = json.loads(self.get("/devices"))
         self.assertEqual(body["devices"], [
-            {"id": "00008030-ABCDEF", "platform": "ios", "model": None},
-            {"id": SERIAL, "platform": "android", "model": "Fake-Model"},
+            {"id": "00008030-ABCDEF", "platform": "ios", "kind": "physical", "model": None,
+             "name": None, "state": "available"},
+            {"id": SERIAL, "platform": "android", "kind": "physical", "model": "Fake-Model",
+             "name": None, "state": "available"},
         ])
 
     def test_device_events_send_the_list_then_each_change(self):
@@ -263,7 +270,8 @@ class ServiceTests(unittest.TestCase):
                     changed = self.next_device_event(r)
         self.assertEqual(changed["errors"], {"ios": "devicectl down"})
         self.assertEqual(changed["devices"], [
-            {"id": SERIAL, "platform": "android", "model": "Fake-Model"},
+            {"id": SERIAL, "platform": "android", "kind": "physical", "model": "Fake-Model",
+             "name": None, "state": "available"},
         ])
 
     def test_device_events_require_the_token(self):
