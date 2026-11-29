@@ -181,6 +181,15 @@ class SimulatorTests(unittest.TestCase):
         self.assertEqual(f.v.simulator(SIM)["state"], "shutdown")
         self.assertIn(SIM, f.forgotten)
 
+    def test_shutdown_stops_the_wda_run_that_would_boot_it_again(self):
+        f = Fixture(self)
+        f.v.resolve(SIM)
+        real_run = vd.subprocess.run
+        with patch.object(vd.subprocess, "run", side_effect=real_run) as run:
+            f.v.shutdown(SIM)
+        self.assertIn(["pkill", "-f", f"xcodebuild.*-destination id={SIM}"],
+                      [c.args[0] for c in run.call_args_list])
+
     def test_held_device_is_never_idle(self):
         f = Fixture(self)
         f.v.resolve(SIM)

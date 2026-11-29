@@ -519,12 +519,14 @@ Name              Hostname   Identifier                         State           
 Server\u2019s iPhone              00008030-000C50D42EE3802E (UDID)   available (paired)   iPhone SE (iPhone12,8)   physical
 Plugged iPhone               00008030-AAAAAAAAAAAAAAAA (UDID)   connected            iPhone 15                physical
 Gone iPhone                  00008030-BBBBBBBBBBBBBBBB (UDID)   unavailable          iPhone 12                physical
+iPhone 17                    C583ED39-9999-4E54-A3CE-6E7EF8AC4491 (UDID)   connected   iPhone 17 (iPhone18,3)       simulated
 """
 
 
 class DeviceListingTests(unittest.TestCase):
     def test_paired_and_connected_phones_are_usable_and_unavailable_is_not(self):
-        # The first row is verbatim output from a real iPhone on macOS 27.
+        # The first row is verbatim output from a real iPhone on macOS 27, the
+        # simulator row verbatim from a booted simulator: listed as a simulator, not here.
         self.assertEqual(controller.parse_devicectl_devices(DEVICECTL_OUTPUT),
                          ["00008030-000C50D42EE3802E", "00008030-AAAAAAAAAAAAAAAA"])
 

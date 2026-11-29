@@ -523,11 +523,13 @@ def parse_devicectl_devices(output):
 
     A row reads `Name  Host  00008030-... (UDID)  available (paired)  Model  physical`.
     The state can be `available` or `connected`; only `unavailable` means unusable.
+    Booted simulators are listed too, ending in `simulated`; they are skipped
+    here and listed as simulators (virtual_devices.py).
     """
     udids = []
     for line in (output or "").splitlines():
         parts = line.split()
-        if "(UDID)" not in parts:
+        if "(UDID)" not in parts or parts[-1] == "simulated":
             continue
         idx = parts.index("(UDID)")
         state = parts[idx + 1].lower() if idx + 1 < len(parts) else ""

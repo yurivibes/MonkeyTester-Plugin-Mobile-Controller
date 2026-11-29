@@ -379,6 +379,7 @@ class VirtualDevices:
         elif self.is_simulator(dev_id):
             with self._boot_lock(dev_id):
                 self.on_shutdown(dev_id)
+                self._stop_wda(dev_id)
                 sim = self.simulator(dev_id)
                 if sim and sim["state"] != "shutdown":
                     self._run(self.simctl + ["shutdown", dev_id], 120)
@@ -390,6 +391,21 @@ class VirtualDevices:
             self._last_used.pop(dev_id, None)
         self.log(f"shut down {dev_id}")
         return True
+
+    def _stop_wda(self, udid):
+        """End the WebDriverAgent xcodebuild run on this simulator.
+
+        The XCUITest driver keeps WDA running after its session is deleted, and
+        a running `xcodebuild -destination id=<udid>` boots the simulator again
+        right after `simctl shutdown`.
+        """
+        if not re.fullmatch(r"[0-9A-Fa-f-]{8,64}", udid):
+            return
+        try:
+            subprocess.run(["pkill", "-f", f"xcodebuild.*-destination id={udid}"],
+                           capture_output=True, timeout=10)
+        except Exception as e:
+            self.log(f"stopping WDA on {udid} failed: {e}")
 
     def _kill_emulator(self, dev_id, serial):
         try:
