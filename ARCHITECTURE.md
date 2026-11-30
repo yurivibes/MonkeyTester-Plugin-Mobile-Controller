@@ -23,9 +23,11 @@ Clients are the viewer and test runner in MonkeyTester. The API is the only coup
 | `device_controller.py` | Startup checks, HTTP routes, validation, Appium sessions, adb and devicectl calls, recordings |
 | `virtual_devices.py` | iOS simulators and Android AVDs: listing, stable ids, boot on demand, idle shutdown |
 | `android_stream.py` | One shared `screenrecord | ffmpeg` capture per Android device, for streams and recordings |
+| `ios_stream.py` | Reads WebDriverAgent's MJPEG stream into bare JPEGs, and the screenshot-polling fallback |
 | `docs_page.py` | Renders README.md as the `GET /docs` HTML page. Shared verbatim by every MonkeyTester plugin; don't edit this copy |
 | `tests/fake_adb.py` | Stand-in for adb that serves real PNG and H.264 |
 | `tests/fake_simctl.py` | Stand-in for `xcrun simctl` that keeps simulator state in a JSON file |
+| `tests/test_ios_stream.py` | The iOS stream (MJPEG parsing, a fake WDA MJPEG server, the fallback, session caps) and the iOS long-press |
 | `tests/test_virtual_devices.py` | Simulator/AVD listing, boot, idle shutdown, limits, and their HTTP routes |
 | `tests/test_security.py` | Bind/token rule, auth, validators, traversal, size limits, upload cleanup, `/docs` |
 | `tests/test_docs_page.py` | The shared README renderer (copied with `docs_page.py`) |
@@ -54,7 +56,8 @@ Bodies need a `Content-Length` within the limit (JSON 1 MiB, uploads `CONTROLLER
 otherwise 413 is sent before the body is read. Chunked bodies get 411. Uploads are streamed into
 a private per-request work directory, which is deleted before the reply.
 
-Once a stream has sent its headers, a failure can only close the connection, so it's logged.
+A stream sends its headers only once it has its first frame, so a failure to reach the device is
+still a JSON error. After that, a failure can only close the connection, so it's logged.
 
 Actions are validated by `validate_action` before anything reaches a device. This also keeps
 input out of the device shell: `adb shell` joins its arguments into a command line, so bundle
@@ -82,6 +85,7 @@ The server uses one thread per request.
 | Recordings | One lock. The device is claimed before the slow start call, so two starts can't both succeed |
 | Device list | Shared for 1 second, so event subscribers don't each run `devicectl` and `adb` every poll |
 | Android capture | One per device, reference counted, in `android_stream.py` |
+| iOS stream | One connection to WebDriverAgent's MJPEG server per viewer (it serves several). MJPEG ports are handed out under one lock, one per device for the life of the process |
 
 ## Failure behaviour
 
@@ -89,6 +93,10 @@ The server uses one thread per request.
 - **iOS coordinates:** the screen scale comes from the device and is cached. If it can't be read,
   the action fails instead of guessing a scale and tapping the wrong place. The screen size comes
   from a real screenshot, so it can't disagree with one.
+- **iOS stream:** each Appium session asks for its own `appium:mjpegServerPort`. If Appium can't
+  forward that port, the session is created again without it, so actions keep working, and the
+  stream polls screenshots instead. The same fallback covers a WebDriverAgent that sends nothing
+  on the port (a reused one keeps the MJPEG port it started with). See API.md, "Live stream".
 - **Recordings:** a failed start or stop still releases the device. Finished videos are deleted
   after 24 hours.
 - **Simulators and emulators:** each route maps the id first (`resolve_device`): an AVD id

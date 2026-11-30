@@ -329,10 +329,32 @@ class ServiceTests(unittest.TestCase):
         self.assertIn(b"--frame", data)
         self.assertIn(b"\xff\xd8", data)
 
-    def test_ios_stream_points_to_frame(self):
-        status, error = self.error_of("GET", "/devices/00008030-ABCDEF/stream")
+    def test_ios_stream_without_mjpeg_or_ffmpeg_points_to_frame(self):
+        with patch.object(controller, "ios_mjpeg_port", return_value=None), \
+                patch.object(controller.ios_stream, "ffmpeg_available", return_value=False):
+            status, error = self.error_of("GET", "/devices/00008030-ABCDEF/stream")
         self.assertEqual((status, error["code"]), (404, "stream_unsupported"))
         self.assertIn("/devices/00008030-ABCDEF/frame", error["message"])
+
+    def test_long_press_is_a_swipe_that_does_not_move(self):
+        self.action("long-press", x=100, y=200)
+        self.action("long-press", x=5, y=6, duration_ms=1500)
+        log = self.adb_log.read_text()
+        self.assertIn("input swipe 100 200 100 200 800", log)
+        self.assertIn("input swipe 5 6 5 6 1500", log)
+
+    def test_long_press_is_validated_before_the_device(self):
+        for bad in ({"x": 1}, {"x": 1, "y": "a"}, {"x": 1, "y": 2, "duration_ms": 10},
+                    {"x": 1, "y": 2, "duration_ms": 10001}, {"x": 1, "y": 2, "duration_ms": "x"},
+                    {"x": 1, "y": 2, "duration_ms": True}):
+            status, error = self.error_of("POST", f"/devices/{SERIAL}/actions",
+                                          {"action": "long-press", **bad})
+            self.assertEqual((status, error["code"]), (400, "invalid_request"), bad)
+        self.assertNotIn("input swipe", self.adb_log.read_text())
+
+    def test_keyevent_187_opens_recents_on_android(self):
+        self.action("keyevent", code=187)
+        self.assertIn("input keyevent 187", self.adb_log.read_text())
 
     def test_recording_downloads_an_mp4(self):
         started = self.post(f"/devices/{SERIAL}/recordings", {})

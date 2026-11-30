@@ -59,6 +59,15 @@ Environment:
   ANDROID_HOME         — Android SDK (default ~/Library/Android/sdk)
   ADB_BIN              — adb binary (default $ANDROID_HOME/platform-tools/adb)
   JAVA_HOME            — JDK for Appium's UiAutomator2 driver (auto-detected)
+  IOS_MJPEG_PORT_BASE  — first local port for WDA's MJPEG server (default
+                         9100); each iPhone/simulator gets its own port from
+                         here up, sent as `appium:mjpegServerPort`
+  IOS_MJPEG_FPS        — WDA MJPEG frame rate, 1-60 (default 15)
+  IOS_MJPEG_SCALE      — WDA MJPEG scaling factor in percent, 1-100 (default
+                         100, full device pixels like the Android stream)
+  IOS_MJPEG_QUALITY    — WDA MJPEG JPEG quality, 1-100 (default 50)
+  IOS_STREAM_POLL_FPS  — screenshots per second when an iOS stream has to
+                         fall back to polling (default 2)
   ADB_CONNECT          — comma list of wireless IP:PORT to keep adb-connected
                          (retried by a background thread every 30s, alongside
                          wireless devices found through adb mDNS)
@@ -103,6 +112,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import android_stream
+import ios_stream
 import virtual_devices
 from docs_page import docs_html
 
@@ -199,6 +209,28 @@ DEVICE_EVENTS_POLL_SECS = 2.0
 DEVICE_EVENTS_KEEPALIVE_SECS = 15.0
 ADB_CONNECT = [p.strip() for p in
                os.environ.get("ADB_CONNECT", "").split(",") if p.strip()]
+
+
+
+def _env_int(name, default, low, high):
+    """An integer setting from the environment, clamped; a bad value gives the default."""
+    try:
+        value = int(os.environ.get(name, "").strip() or default)
+    except ValueError:
+        value = default
+    return max(low, min(high, value))
+
+
+IOS_MJPEG_PORT_BASE = _env_int("IOS_MJPEG_PORT_BASE", 9100, 1024, 65000)
+IOS_MJPEG_PORT_SPAN = 200
+IOS_MJPEG_FPS = _env_int("IOS_MJPEG_FPS", 15, 1, 60)
+IOS_MJPEG_SCALE = _env_int("IOS_MJPEG_SCALE", 100, 1, 100)
+IOS_MJPEG_QUALITY = _env_int("IOS_MJPEG_QUALITY", 50, 1, 100)
+IOS_MJPEG_RECONNECTS = 2  # times a WDA stream that ended after frames is reopened
+try:
+    IOS_STREAM_POLL_FPS = max(0.1, min(10.0, float(os.environ.get("IOS_STREAM_POLL_FPS", "2"))))
+except ValueError:
+    IOS_STREAM_POLL_FPS = 2.0
 
 APP_DIR = Path(tempfile.gettempdir()) / "mt_ios_apps"
 VIDEO_DIR = Path(tempfile.gettempdir()) / "mt_ios_video"
@@ -394,10 +426,46 @@ _sessions = {}  # udid -> {"sid": str, "created": float}
 _session_locks = {}  # udid -> Lock; creating a session can take minutes (WDA build)
 _session_locks_guard = threading.Lock()
 _screen_scales = {}  # udid -> points-to-pixels factor
+_mjpeg_ports = {}  # udid -> local port of WDA's MJPEG server; kept for the process
+_mjpeg_ports_lock = threading.Lock()
 
 
-def build_caps(udid, simulator=None):
-    """Session caps. A simulator runs an unsigned WDA, so it gets no signing caps."""
+def _port_free(port):
+    """True when nothing listens on 127.0.0.1:port right now."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        try:
+            s.bind(("127.0.0.1", port))
+        except OSError:
+            return False
+    return True
+
+
+def mjpeg_port_for(udid):
+    """This device's MJPEG port, the same one for the life of the process.
+
+    Ports are handed out from IOS_MJPEG_PORT_BASE up. A port already taken by
+    another device, or by another program on this Mac (for example an Appium
+    session another controller holds), is skipped. None when all are taken.
+    """
+    with _mjpeg_ports_lock:
+        if udid in _mjpeg_ports:
+            return _mjpeg_ports[udid]
+        taken = set(_mjpeg_ports.values())
+        for port in range(IOS_MJPEG_PORT_BASE, IOS_MJPEG_PORT_BASE + IOS_MJPEG_PORT_SPAN):
+            if port not in taken and _port_free(port):
+                _mjpeg_ports[udid] = port
+                return port
+    log(f"no free MJPEG port from {IOS_MJPEG_PORT_BASE}; {udid[:8]} streams by polling")
+    return None
+
+
+def build_caps(udid, simulator=None, mjpeg_port=None):
+    """Session caps. A simulator runs an unsigned WDA, so it gets no signing caps.
+
+    `mjpeg_port` becomes `appium:mjpegServerPort`: WDA serves its MJPEG stream
+    there, and on a real device Appium forwards it to the same local port.
+    APPIUM_CAPS_JSON can still override it.
+    """
     if simulator is None:
         simulator = _virtual.is_simulator(udid)
     caps = {
@@ -407,6 +475,8 @@ def build_caps(udid, simulator=None):
         "appium:bundleId": "com.apple.springboard",
         "appium:newCommandTimeout": 3600,
     }
+    if mjpeg_port:
+        caps["appium:mjpegServerPort"] = int(mjpeg_port)
     if not simulator:
         org = os.environ.get("APPIUM_ORG_ID", "").strip()
         if org:
@@ -450,17 +520,45 @@ def get_session(udid):
         if not ensure_appium():
             raise RuntimeError("Appium is not available on the controller Mac")
         log(f"creating Appium session for {udid} (first use may build WDA — slow)")
-        body = http_json("POST", f"{APPIUM_URL}/session",
-                         {"capabilities": {"alwaysMatch": build_caps(udid)}},
-                         timeout=300)
-        value = body.get("value") or {}
-        sid = value.get("sessionId")
-        if not sid:
-            raise RuntimeError(f"Appium session creation failed: "
-                               f"{json.dumps(body)[:300]}")
-        _sessions[udid] = {"sid": sid, "created": time.time()}
-        log(f"Appium session for {udid[:8]}: {sid}")
+        caps = build_caps(udid, mjpeg_port=mjpeg_port_for(udid))
+        try:
+            sid = _create_session(caps)
+        except urllib.error.HTTPError as e:
+            detail = _http_error_text(e)
+            if "appium:mjpegServerPort" not in caps or "mjpeg" not in detail.lower():
+                raise RuntimeError(f"Appium session creation failed: HTTP {e.code}: "
+                                   f"{detail[:300]}") from None
+            # The MJPEG port couldn't be forwarded. Actions matter more than
+            # the stream: retry without it, and the stream polls screenshots.
+            log(f"MJPEG port {caps['appium:mjpegServerPort']} refused for {udid[:8]}; "
+                f"retrying without it: {detail[:200]}")
+            caps.pop("appium:mjpegServerPort")
+            try:
+                sid = _create_session(caps)
+            except urllib.error.HTTPError as e2:
+                raise RuntimeError(f"Appium session creation failed: HTTP {e2.code}: "
+                                   f"{_http_error_text(e2)[:300]}") from None
+        _sessions[udid] = {"sid": sid, "created": time.time(),
+                           "mjpeg_port": caps.get("appium:mjpegServerPort")}
+        log(f"Appium session for {udid[:8]}: {sid} "
+            f"(MJPEG port {caps.get('appium:mjpegServerPort') or 'none'})")
         return sid
+
+
+def _http_error_text(error):
+    try:
+        return error.read().decode(errors="replace")
+    except Exception:
+        return str(error)
+
+
+def _create_session(caps):
+    body = http_json("POST", f"{APPIUM_URL}/session",
+                     {"capabilities": {"alwaysMatch": caps}}, timeout=300)
+    sid = (body.get("value") or {}).get("sessionId")
+    if not sid:
+        raise RuntimeError(f"Appium session creation failed: {json.dumps(body)[:300]}")
+    return sid
 
 
 def mobile(udid, script, args=None, timeout=60):
@@ -503,6 +601,76 @@ def w3c_swipe(udid, x1, y1, x2, y2, ms=300, timeout=60):
     http_json("POST", f"{APPIUM_URL}/session/{sid}/actions", actions,
               timeout=timeout)
     return {"ok": True}
+
+
+def w3c_long_press(udid, x, y, ms=800, timeout=60):
+    """Touch (x, y) in points, hold for `ms`, release. Standard W3C pointer
+    actions; no `origin`, so it defaults to the viewport (WDA fails on
+    `"origin": "pointer"`)."""
+    sid = get_session(udid)
+    actions = {"actions": [{"type": "pointer", "id": "mt-long-press",
+                            "parameters": {"pointerType": "touch"},
+                            "actions": [
+                                {"type": "pointerMove", "duration": 0,
+                                 "x": int(x), "y": int(y)},
+                                {"type": "pointerDown", "button": 0},
+                                {"type": "pause", "duration": int(ms)},
+                                {"type": "pointerUp", "button": 0}]}]}
+    http_json("POST", f"{APPIUM_URL}/session/{sid}/actions", actions,
+              timeout=timeout + int(ms) / 1000)
+    return {"ok": True}
+
+
+# ── iOS live stream ──
+
+def ios_mjpeg_port(udid):
+    """The MJPEG port of the device's session (creating the session if needed),
+    or None when that session has none. WDA's stream settings are applied
+    once per session."""
+    sid = get_session(udid)
+    entry = _sessions.get(udid) or {}
+    port = entry.get("mjpeg_port")
+    if port and not entry.get("mjpeg_settings"):
+        try:
+            http_json("POST", f"{APPIUM_URL}/session/{sid}/appium/settings",
+                      {"settings": {"mjpegServerFramerate": IOS_MJPEG_FPS,
+                                    "mjpegScalingFactor": IOS_MJPEG_SCALE,
+                                    "mjpegServerScreenshotQuality": IOS_MJPEG_QUALITY}},
+                      timeout=30)
+        except Exception as e:  # the stream still works with WDA's defaults
+            log(f"could not apply MJPEG settings for {udid[:8]}: {e}")
+        entry["mjpeg_settings"] = True
+    return port
+
+
+def ios_stream_frames(udid):
+    """JPEG frames of an iOS device's screen, for GET /devices/<id>/stream.
+
+    Prefers WDA's MJPEG server on the session's port. If the session has no
+    port, or WDA doesn't send a frame on it (for example a WDA that was already
+    running was reused with another port), it polls screenshots instead.
+    The first frame is produced before the caller sends any header, so a
+    device that can't be reached still gets a JSON error.
+    """
+    port = ios_mjpeg_port(udid)
+    if port:
+        for _ in range(IOS_MJPEG_RECONNECTS + 1):
+            sent = False
+            try:
+                for frame in ios_stream.wda_mjpeg_frames(port):
+                    sent = True
+                    yield frame
+            except ios_stream.NoFrames as e:
+                log(f"WDA MJPEG on port {port} for {udid[:8]}: {e}")
+            if not sent:
+                break
+            time.sleep(0.2)  # WDA ended a stream that worked: reconnect
+        log(f"iOS stream for {udid[:8]} falls back to polling screenshots")
+    if not ios_stream.ffmpeg_available():
+        raise ApiError(404, "stream_unsupported",
+                       "no MJPEG stream from WebDriverAgent and no ffmpeg to encode "
+                       f"screenshots; poll /devices/{udid}/frame instead")
+    yield from ios_stream.polled_frames(lambda: screenshot_png(udid), fps=IOS_STREAM_POLL_FPS)
 
 
 # ── devicectl ──
@@ -1065,6 +1233,12 @@ def android_action(serial, action, params):
             str(int(params["x2"])), str(int(params["y2"])), str(ms),
             timeout=60)
         return {"ok": True}
+    if action == "long-press":
+        # A swipe that doesn't move is a touch held for its duration.
+        x, y = str(int(params["x"])), str(int(params["y"]))
+        adb(serial, "shell", "input", "swipe", x, y, x, y, str(long_press_ms(params)),
+            timeout=60)
+        return {"ok": True}
     if action == "text":
         # `input text` only takes basic ASCII. adb joins its arguments into a
         # device shell command, so quote to keep metacharacters literal.
@@ -1179,7 +1353,10 @@ ACTION_PARAMS = {
     "terminate": ("bundle_id",),
     "clear-data": ("bundle_id",),
     "unlock": (),
+    "long-press": ("x", "y"),
 }
+LONG_PRESS_DEFAULT_MS = 800
+LONG_PRESS_MS_RANGE = (50, 10000)  # the same range swipe is clamped to on Android
 _INTEGER_PARAMS = ("x", "y", "x1", "y1", "x2", "y2", "code", "count", "duration_ms")
 
 
@@ -1200,6 +1377,14 @@ def validate_action(action, params):
                                f"{name} must be an integer") from None
     if "bundle_id" in params:
         validate_bundle_id(params["bundle_id"])
+    if action == "long-press":
+        low, high = LONG_PRESS_MS_RANGE
+        optional_int(params, "duration_ms", LONG_PRESS_DEFAULT_MS, low, high)
+
+
+def long_press_ms(params):
+    low, high = LONG_PRESS_MS_RANGE
+    return optional_int(params, "duration_ms", LONG_PRESS_DEFAULT_MS, low, high)
 
 
 def validate_bundle_id(bundle_id):
@@ -1222,6 +1407,9 @@ def do_action(udid, action, params):
         x2, y2 = px_to_pt(udid, params["x2"], params["y2"])
         return w3c_swipe(udid, x1, y1, x2, y2,
                          ms=params.get("duration_ms", 300))
+    if action == "long-press":
+        x, y = px_to_pt(udid, params["x"], params["y"])
+        return w3c_long_press(udid, x, y, ms=long_press_ms(params))
     if action == "text":
         text = params.get("text", "")
         return mobile(udid, "mobile: keys", {"keys": list(text)}, timeout=90)
@@ -1694,14 +1882,28 @@ class Handler(BaseHTTPRequestHandler):
             idle += DEVICE_EVENTS_POLL_SECS
 
     def _stream_device(self, dev):
-        if detect_platform(dev) != "android":
-            raise ApiError(404, "stream_unsupported",
-                           f"iOS has no live stream; poll /devices/{dev}/frame instead")
-        self._start_stream("multipart/x-mixed-replace; boundary=frame")
-        for frame in _streams.frames(dev):
-            self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\n"
-                             b"Content-Length: %d\r\n\r\n" % len(frame))
-            self.wfile.write(frame + b"\r\n")
+        """MJPEG with boundary `frame`: adb screenrecord on Android, WDA's MJPEG
+        server (or polled screenshots) on iOS."""
+        if detect_platform(dev) == "android":
+            frames = _streams.frames(dev)
+        else:
+            frames = ios_stream_frames(dev)
+        try:
+            first = next(frames, None)  # errors before this still get a JSON body
+            if first is None:
+                raise RuntimeError("the device stream ended before its first frame")
+            self._start_stream("multipart/x-mixed-replace; boundary=frame")
+            self._write_frame(first)
+            for frame in frames:
+                self._write_frame(frame)
+        finally:
+            frames.close()
+
+    def _write_frame(self, frame):
+        self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\n"
+                         b"Content-Length: %d\r\n\r\n" % len(frame))
+        self.wfile.write(frame + b"\r\n")
+        self.wfile.flush()
 
     def _handle_apk_install(self, upload, work_dir, udid):
         """Install an .apk on an Android device.
