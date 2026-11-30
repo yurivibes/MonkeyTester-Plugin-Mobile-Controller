@@ -25,7 +25,7 @@ Branch on `code`. `message` is for people and can change.
 |---|---|---|
 | 400 | `invalid_request`, `unknown_action`, `invalid_app`, `not_virtual` | The request is wrong. Retrying won't help |
 | 401 | `unauthorized` | Missing or wrong token |
-| 404 | `not_found`, `recording_not_found`, `stream_unsupported` | No such route or recording, or the device can't do this |
+| 404 | `not_found`, `recording_not_found`, `stream_unsupported` | No such route or recording, or the device can't do this (`stream_unsupported`: an iOS stream with neither a WebDriverAgent MJPEG stream nor ffmpeg on the Mac) |
 | 409 | `device_locked`, `capacity_exceeded` | The device's state prevents this right now, or booting one more simulator/emulator would pass `VIRTUAL_MAX_BOOTED` |
 | 411 | `length_required` | An upload without `Content-Length`, or any chunked body |
 | 413 | `body_too_large` | JSON over 1 MiB, an app over `CONTROLLER_MAX_UPLOAD_MB` (default 2048 MiB), or an archive that unpacks to more than 4× that |
@@ -42,7 +42,7 @@ Branch on `code`. `message` is for people and can change.
 | `GET /devices/<id>/frame` | One PNG screenshot |
 | `GET /devices/<id>/screen` | `{width, height, scale}`. `width`/`height` in device pixels; `scale` is pixels per point (iOS, from `mobile: deviceScreenInfo`) or per dp (Android, `wm density` / 160, the override density when one is set) |
 | `GET /devices/<id>/elements` | Layout of the current screen, see below |
-| `GET /devices/<id>/stream` | Live MJPEG, `multipart/x-mixed-replace; boundary=frame`. Android only; iOS returns `stream_unsupported`, so poll `frame` |
+| `GET /devices/<id>/stream` | Live MJPEG, `multipart/x-mixed-replace; boundary=frame`, each part `Content-Type: image/jpeg` with a `Content-Length`. Android and iOS (iPhones and simulators), see "Live stream" below |
 | `POST /devices/<id>/boot` | Boots a simulator/emulator and returns `{ok}` once it is ready. 400 `not_virtual` for a phone |
 | `POST /devices/<id>/shutdown` | Shuts a simulator/emulator down (also one this service didn't boot). Returns `{ok}` |
 | `POST /devices/<id>/actions` | `{action, ...}`, see below. Returns `{ok, value}` |
@@ -70,6 +70,41 @@ Mac is listed, running or not.
   (`emulator-5554`) also works as an id.
 - **Apps on a simulator** need a simulator build (`xcodebuild -sdk iphonesimulator`). A device
   build is refused with 400 `invalid_app`.
+
+## Live stream
+
+`GET /devices/<id>/stream` answers the same way on both platforms:
+
+```
+HTTP/1.1 200 OK
+Content-Type: multipart/x-mixed-replace; boundary=frame
+
+--frame
+Content-Type: image/jpeg
+Content-Length: 48213
+
+<JPEG bytes>
+--frame
+...
+```
+
+The stream runs until the client disconnects. While the screen is idle the last frame is sent
+again about once a second. Headers are sent only once the first frame exists, so a device that
+can't be reached (Appium down, WebDriverAgent failing) gets the usual JSON error instead of an
+empty stream. Frames are in device pixels (full size) unless `IOS_MJPEG_SCALE` says otherwise.
+
+| Platform | Source |
+|---|---|
+| Android | `adb exec-out screenrecord` decoded by ffmpeg, shared by every viewer of the device |
+| iOS | WebDriverAgent's MJPEG server, re-framed with the `frame` boundary. Each device's Appium session is created with its own `appium:mjpegServerPort` (from `IOS_MJPEG_PORT_BASE`, default 9100, upwards); on an iPhone Appium forwards it to the same port on the Mac. About 15 frames a second (`IOS_MJPEG_FPS`), set through the session's `mjpegServerFramerate`, `mjpegScalingFactor` and `mjpegServerScreenshotQuality` settings |
+| iOS fallback | When the session has no MJPEG port, or WebDriverAgent sends no frame on it within 5 seconds, the controller takes screenshots through the session and encodes them with ffmpeg instead: about 2 frames a second (`IOS_STREAM_POLL_FPS`) |
+
+The iOS session is created on demand, like for actions, and is shared with them. The fallback
+is used rather than recreating a working session. It covers a session created without the
+port, a port that couldn't be forwarded (the session is then created without it), and a
+WebDriverAgent that was already running on the phone and was reused: WebDriverAgent picks its
+MJPEG port when it starts, so a reused one keeps the port it started with. The default port
+9100 is WebDriverAgent's own default, so one phone streams at full rate even then.
 
 ## Elements
 
@@ -116,10 +151,11 @@ auto-detection. A missing or malformed parameter returns 400 without touching th
 |---|---|---|
 | `tap` | `x, y` | |
 | `swipe` | `x1, y1, x2, y2, duration_ms?` | |
+| `long-press` | `x, y, duration_ms?` | Touch and hold, `duration_ms` 50 to 10000 (default 800); anything else is 400 `invalid_request`. Android sends `input swipe x y x y duration_ms`; iOS sends W3C pointer actions (move, down, pause, up) after converting pixels to points |
 | `text` | `text` | |
 | `delete` | `count?` | Backspace `count` times |
 | `dismiss-keyboard` | | |
-| `keyevent` | `code` | Android key code; iOS maps 3, 4 and 66 and skips the rest |
+| `keyevent` | `code` | Android key code, sent with `input keyevent`: e.g. 3 home, 4 back, 66 enter, 187 recent apps (`KEYCODE_APP_SWITCH`). iOS maps 3 (home button), 4 (hides the keyboard) and 66 (return) and answers any other code, 187 included, with `value: {skipped}` |
 | `launch` | `bundle_id` | |
 | `terminate` | `bundle_id` | |
 | `clear-data` | `bundle_id` | Android only; iOS returns `value: {skipped}` because data can't be cleared there |

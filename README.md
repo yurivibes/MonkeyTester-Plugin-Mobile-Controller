@@ -21,7 +21,8 @@ MonkeyTester (Linux) ──HTTP──► device_controller.py (Mac, :8090)
 
 The service itself needs only the Python standard library. On the Mac, install
 Xcode, Appium with the XCUITest driver, Android platform-tools and ffmpeg
-(`brew install ffmpeg`). Android live view and recording need ffmpeg.
+(`brew install ffmpeg`). Android live view and recording need ffmpeg, and so does the
+iOS live view when it has to fall back to screenshots.
 
 ```bash
 CONTROLLER_TOKEN=$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))') \
@@ -81,6 +82,10 @@ for the threat model and what is not covered.
   Pairing is per host, so a pairing with another machine doesn't carry over. Paired
   phones advertised over mDNS are connected automatically every 30 s. Set
   `ADB_CONNECT` to a comma-separated `IP:PORT` list to add others.
+
+- **iOS live view:** `GET /devices/<id>/stream` proxies WebDriverAgent's MJPEG stream (about
+  15 frames a second). Each iPhone or simulator uses one local port from `IOS_MJPEG_PORT_BASE`
+  (9100) upwards, so keep that range free on the Mac. See API.md, "Live stream".
 
 See the top of `device_controller.py` for every environment variable.
 
