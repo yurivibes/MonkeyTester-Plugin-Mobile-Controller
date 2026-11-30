@@ -62,6 +62,19 @@ Environment:
   ADB_CONNECT          — comma list of wireless IP:PORT to keep adb-connected
                          (retried by a background thread every 30s, alongside
                          wireless devices found through adb mDNS)
+
+Simulators and emulators (see virtual_devices.py): every available iOS
+simulator and Android AVD is listed and booted on first use.
+  SIMCTL               — simctl command (default "xcrun simctl")
+  EMULATOR_BIN         — Android emulator (default $ANDROID_HOME/emulator/emulator)
+  ANDROID_AVD_HOME     — where AVDs live (default ~/.android/avd)
+  EMULATOR_ARGS        — extra emulator flags (default
+                         "-no-window -no-audio -no-boot-anim")
+  VIRTUAL_BOOT_TIMEOUT_SECS — longest a boot may take (default 300)
+  VIRTUAL_IDLE_SHUTDOWN_SECS — shut down a simulator/emulator this controller
+                         booted after this long unused (default 900, 0 = never)
+  VIRTUAL_MAX_BOOTED   — most simulators + emulators running at once
+                         (default 3, 0 = no limit); past it a boot gets 409
 """
 import base64
 import hmac
@@ -90,6 +103,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import android_stream
+import virtual_devices
 from docs_page import docs_html
 
 # Bumped when the HTTP contract in API.md changes incompatibly.
@@ -382,7 +396,10 @@ _session_locks_guard = threading.Lock()
 _screen_scales = {}  # udid -> points-to-pixels factor
 
 
-def build_caps(udid):
+def build_caps(udid, simulator=None):
+    """Session caps. A simulator runs an unsigned WDA, so it gets no signing caps."""
+    if simulator is None:
+        simulator = _virtual.is_simulator(udid)
     caps = {
         "platformName": "iOS",
         "appium:automationName": "XCUITest",
@@ -390,15 +407,16 @@ def build_caps(udid):
         "appium:bundleId": "com.apple.springboard",
         "appium:newCommandTimeout": 3600,
     }
-    org = os.environ.get("APPIUM_ORG_ID", "").strip()
-    if org:
-        caps["appium:xcodeOrgId"] = org
-    signing = os.environ.get("APPIUM_SIGNING_ID", "Apple Development").strip()
-    if signing:
-        caps["appium:xcodeSigningId"] = signing
-    wda_bundle = os.environ.get("APPIUM_WDA_BUNDLE_ID", "").strip()
-    if wda_bundle:
-        caps["appium:updatedWDABundleId"] = wda_bundle
+    if not simulator:
+        org = os.environ.get("APPIUM_ORG_ID", "").strip()
+        if org:
+            caps["appium:xcodeOrgId"] = org
+        signing = os.environ.get("APPIUM_SIGNING_ID", "Apple Development").strip()
+        if signing:
+            caps["appium:xcodeSigningId"] = signing
+        wda_bundle = os.environ.get("APPIUM_WDA_BUNDLE_ID", "").strip()
+        if wda_bundle:
+            caps["appium:updatedWDABundleId"] = wda_bundle
     extra = os.environ.get("APPIUM_CAPS_JSON", "").strip()
     if extra:
         try:
@@ -505,11 +523,13 @@ def parse_devicectl_devices(output):
 
     A row reads `Name  Host  00008030-... (UDID)  available (paired)  Model  physical`.
     The state can be `available` or `connected`; only `unavailable` means unusable.
+    Booted simulators are listed too, ending in `simulated`; they are skipped
+    here and listed as simulators (virtual_devices.py).
     """
     udids = []
     for line in (output or "").splitlines():
         parts = line.split()
-        if "(UDID)" not in parts:
+        if "(UDID)" not in parts or parts[-1] == "simulated":
             continue
         idx = parts.index("(UDID)")
         state = parts[idx + 1].lower() if idx + 1 < len(parts) else ""
@@ -518,10 +538,39 @@ def parse_devicectl_devices(output):
     return udids
 
 
+def parse_devicectl_names(output):
+    """udid -> {"name", "model"} from the `devicectl list devices` table.
+
+    The columns are aligned under the header, so the header's column starts
+    cut each row: the name (it may contain spaces) ends where `Hostname`
+    starts, the model sits between `Model` and `Reality`.
+    """
+    lines = (output or "").splitlines()
+    header = next((ln for ln in lines if "Identifier" in ln and "Model" in ln), None)
+    if header is None:
+        return {}
+    host_at, model_at = header.find("Hostname"), header.find("Model")
+    reality_at = header.find("Reality")
+    info = {}
+    for line in lines:
+        parts = line.split()
+        if "(UDID)" not in parts:
+            continue
+        udid = parts[parts.index("(UDID)") - 1]
+        name = line[:host_at].strip() if host_at > 0 else ""
+        model = (line[model_at:reality_at] if reality_at > model_at else line[model_at:]).strip()
+        info[udid] = {"name": name or None, "model": model or None}
+    return info
+
+
+_ios_names = {}  # udid -> {"name", "model"} from the last devicectl listing
+
+
 def list_devices():
     rc, out, err = devicectl("list", "devices", timeout=20)
     if rc != 0:
         return [], f"devicectl list failed: {err[:200]}"
+    _ios_names.update(parse_devicectl_names(out))
     return parse_devicectl_devices(out), None
 
 
@@ -692,6 +741,8 @@ def record_stop(token):
             return
         rec["done"] = True
     rec["finished"] = time.time()
+    if rec.get("hold"):
+        _virtual.release(rec["hold"])
     if rec.get("recorder"):
         rec["recorder"].stop()
         return
@@ -836,10 +887,19 @@ def android_model(serial):
     return _android_models.get(serial)
 
 
-def device_list(udids, android):
-    return ([{"id": u, "platform": "ios", "model": None} for u in udids]
-            + [{"id": s, "platform": "android", "model": android_model(s)}
-               for s in android])
+def device_list(udids, android, virtual=(), hidden=()):
+    """GET /devices entries: physical iPhones, adb devices (minus the emulator
+    serials in `hidden`, which `virtual` lists under their AVD id), then
+    simulators and AVDs."""
+    def adb_kind(serial):
+        return "emulator" if virtual_devices.EMULATOR_SERIAL.fullmatch(serial) else "physical"
+    return ([{"id": u, "platform": "ios", "kind": "physical",
+              "model": _ios_names.get(u, {}).get("model"),
+              "name": _ios_names.get(u, {}).get("name"), "state": "available"} for u in udids]
+            + [{"id": s, "platform": "android", "kind": adb_kind(s),
+                "model": android_model(s), "name": None, "state": "available"}
+               for s in android if s not in hidden]
+            + list(virtual))
 
 
 _snapshot_cache = {"at": 0.0, "body": None}
@@ -866,7 +926,13 @@ def device_snapshot():
         except Exception as e:
             android = []
             errors["android"] = str(e)
-        body = {"devices": device_list(udids, android), "errors": errors}
+        try:
+            virtual, virtual_errors, hidden = _virtual.listing(android)
+            errors.update(virtual_errors)
+        except Exception as e:
+            virtual, hidden = [], set()
+            errors["simulators"] = str(e)
+        body = {"devices": device_list(udids, android, virtual, hidden), "errors": errors}
         _snapshot_cache.update(at=time.monotonic(), body=body)
         return body
 
@@ -1067,6 +1133,7 @@ def adb_keepalive():
     while True:
         adb_connect_wireless_once()
         prune_recordings()
+        _virtual.reap_idle()
         time.sleep(30)
 
 
@@ -1094,7 +1161,8 @@ def detect_platform(dev_id, hint=""):
     hint = (hint or "").strip().lower()
     if hint in ("ios", "android"):
         return hint
-    if ":" in dev_id or dev_id in known_android_serials():
+    if ":" in dev_id or virtual_devices.EMULATOR_SERIAL.fullmatch(dev_id) \
+            or dev_id in known_android_serials():
         return "android"
     return "ios"
 
@@ -1192,6 +1260,41 @@ def do_action(udid, action, params):
                                "automatically (passcode/Face ID required)")
         return {"ok": True}
     raise RuntimeError(f"unknown action: {action}")
+
+
+# ── Simulators and emulators ──
+
+def forget_device(dev):
+    """Drop per-device state when a simulator/emulator shuts down, so the next
+    boot starts a new Appium session instead of reusing a dead one."""
+    s = _sessions.pop(dev, None)
+    if s:
+        try:
+            http_json("DELETE", f"{APPIUM_URL}/session/{s['sid']}", timeout=30)
+        except Exception:
+            pass
+    _screen_scales.pop(dev, None)
+    _android_models.pop(dev, None)
+    _snapshot_cache.update(at=0.0, body=None)
+    _android_serials.update(at=0.0, serials=frozenset())
+
+
+_virtual = virtual_devices.VirtualDevices(
+    adb=lambda serial, *args, timeout=60: adb(serial, *args, timeout=timeout),
+    adb_serials=lambda: adb_connected(),
+    log=lambda msg: log(msg),
+    on_shutdown=lambda dev: forget_device(dev))
+
+
+def resolve_device(dev, boot=True):
+    """Validate a device id from a URL and map it to the id the tools use: an
+    AVD id becomes its emulator serial, booting it (or a simulator) first."""
+    validate_device_id(dev)
+    try:
+        target = _virtual.resolve(dev, boot=boot)
+    except virtual_devices.CapacityError as e:
+        raise ApiError(409, "capacity_exceeded", str(e)) from None
+    return target
 
 
 # ── HTTP server ──
@@ -1448,6 +1551,8 @@ class Handler(BaseHTTPRequestHandler):
                 "api_version": API_VERSION,
                 "appium": appium_ready(),
                 "adb": os.path.exists(ADB_BIN),
+                "simctl": _virtual.simctl_available(),
+                "emulator": _virtual.emulator_available(),
                 "recordings": active,
             }
             if docs_available():
@@ -1461,7 +1566,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._stream_device_events()
         m = re.fullmatch(rf"/devices/{DEVICE_ID}/(frame|screen|elements|stream)", path)
         if m:
-            dev, what = m.groups()
+            requested, what = m.groups()
+            dev = resolve_device(requested)
             android = detect_platform(dev) == "android"
             if what == "frame":
                 png = adb_screenshot_png(dev) if android else screenshot_png(dev)
@@ -1475,7 +1581,11 @@ class Handler(BaseHTTPRequestHandler):
             if what == "elements":
                 return self._send_json(200, android_elements(dev) if android
                                        else ios_elements(dev))
-            return self._stream_device(dev)
+            _virtual.hold(requested)
+            try:
+                return self._stream_device(dev)
+            finally:
+                _virtual.release(requested)
         m = re.fullmatch(r"/recordings/([^/]+)/video", path)
         if m:
             rec = _recordings.get(validate_recording_token(m.group(1)))
@@ -1486,21 +1596,36 @@ class Handler(BaseHTTPRequestHandler):
         return False
 
     def _route_post(self, path):
+        m = re.fullmatch(rf"/devices/{DEVICE_ID}/(boot|shutdown)", path)
+        if m:
+            dev, what = m.groups()
+            validate_device_id(dev)
+            if not _virtual.is_virtual_id(dev):
+                raise ApiError(400, "not_virtual",
+                               f"{dev} is not a simulator or emulator on this Mac")
+            if what == "boot":
+                resolve_device(dev)
+            else:
+                _virtual.shutdown(dev)
+            _snapshot_cache.update(at=0.0, body=None)
+            return self._send_json(200, {"ok": True})
         m = re.fullmatch(rf"/devices/{DEVICE_ID}/actions", path)
         if m:
             body = self._read_json()
             action = str(body.pop("action", "")).strip()
-            result = do_action(m.group(1), action, body)
+            validate_action(action, body)
+            result = do_action(resolve_device(m.group(1)), action, body)
             return self._send_json(200, {
                 "ok": True,
                 "value": result if isinstance(result, (dict, list)) else None})
         m = re.fullmatch(rf"/devices/{DEVICE_ID}/apps", path)
         if m:
-            return self._handle_app_install(m.group(1))
+            return self._handle_app_install(resolve_device(m.group(1)))
         m = re.fullmatch(rf"/devices/{DEVICE_ID}/recordings", path)
         if m:
             body = self._read_json()
-            dev = m.group(1)
+            requested = m.group(1)
+            dev = resolve_device(requested)
             if detect_platform(dev) == "android":
                 token = android_record_start(
                     dev, optional_int(body, "time_limit", None, 0, 24 * 3600))
@@ -1508,7 +1633,11 @@ class Handler(BaseHTTPRequestHandler):
                 token = record_start(dev, fps=optional_int(body, "fps", 30, 1, 120),
                                      codec=optional_int(body, "codec", 0, 0, 10))
             with _recordings_lock:
-                replaced = list(_recordings.get(token, {}).get("replaced", []))
+                entry = _recordings.get(token, {})
+                replaced = list(entry.get("replaced", []))
+                if entry:
+                    entry["hold"] = requested
+            _virtual.hold(requested)  # no idle shutdown mid-recording
             return self._send_json(200, {"ok": True, "token": token, "replaced": replaced})
         m = re.fullmatch(r"/recordings/([^/]+)/stop", path)
         if m:
@@ -1522,9 +1651,14 @@ class Handler(BaseHTTPRequestHandler):
             return False
         dev, bundle_id = m.groups()
         validate_bundle_id(bundle_id)
+        dev = resolve_device(dev)
         if detect_platform(dev) == "android":
             out = adb(dev, "shell", "pm", "uninstall", "--user", "0", bundle_id, timeout=300)
             ok, detail = "Success" in out, out
+        elif _virtual.is_simulator(dev):
+            r = subprocess.run(_virtual.simctl + ["uninstall", dev, bundle_id],
+                               capture_output=True, text=True, timeout=300)
+            ok, detail = r.returncode == 0, (r.stdout or r.stderr)
         else:
             rc, out, err = devicectl("device", "uninstall", "app", "--device", dev, bundle_id, timeout=300)
             ok, detail = rc == 0, (out or err)
@@ -1629,11 +1763,37 @@ class Handler(BaseHTTPRequestHandler):
         app_dir = find_app_bundle(work_dir / "unpacked")
         if not app_dir or not safe_path_under(work_dir, app_dir):
             raise ApiError(400, "invalid_app", "no .app bundle in archive")
+        if _virtual.is_simulator(udid):
+            return install_on_simulator(udid, app_dir)
         rc, out, err = devicectl("device", "install", "app",
                                  "--device", udid, str(app_dir), timeout=600)
         if rc != 0:
             raise ApiError(502, "install_failed", describe_install_failure(out, err))
         return {"ok": True, "platform": "ios"}
+
+
+def app_platforms(app_dir):
+    """CFBundleSupportedPlatforms of a .app (e.g. ["iPhoneSimulator"]), [] if unreadable."""
+    import plistlib
+    try:
+        with open(Path(app_dir) / "Info.plist", "rb") as f:
+            value = plistlib.load(f).get("CFBundleSupportedPlatforms") or []
+    except Exception:
+        return []
+    return [str(v) for v in value] if isinstance(value, list) else []
+
+
+def install_on_simulator(udid, app_dir):
+    platforms = app_platforms(app_dir)
+    if platforms and "iPhoneSimulator" not in platforms:
+        raise ApiError(400, "invalid_app",
+                       f"this .app is built for {', '.join(platforms)}; a simulator needs a "
+                       "simulator build (xcodebuild -sdk iphonesimulator)")
+    try:
+        _virtual._run(_virtual.simctl + ["install", udid, str(app_dir)], 600)
+    except RuntimeError as e:
+        raise ApiError(502, "install_failed", f"install failed: {e}") from None
+    return {"ok": True, "platform": "ios"}
 
 
 def clean_app_dir(app_dir=None):
@@ -1704,6 +1864,7 @@ def main():
         server.serve_forever()
     finally:
         server.server_close()
+        _virtual.shutdown_ours()
         stop_appium()
 
 

@@ -22,6 +22,11 @@ sys.path.insert(0, str(ROOT))
 import android_stream
 import device_controller as controller
 
+# No real simulators or AVDs from the machine running the tests.
+_NO_AVDS = tempfile.mkdtemp(prefix="mt-no-avds-")
+controller._virtual.avd_home = _NO_AVDS
+controller._virtual.simctl = ["mt-test-no-simctl"]
+
 FAKE_ADB = str(ROOT / "tests" / "fake_adb.py")
 SERIAL = "10.0.0.9:5555"
 
@@ -249,8 +254,10 @@ class ServiceTests(unittest.TestCase):
     def test_devices_lists_both_platforms(self):
         body = json.loads(self.get("/devices"))
         self.assertEqual(body["devices"], [
-            {"id": "00008030-ABCDEF", "platform": "ios", "model": None},
-            {"id": SERIAL, "platform": "android", "model": "Fake-Model"},
+            {"id": "00008030-ABCDEF", "platform": "ios", "kind": "physical", "model": None,
+             "name": None, "state": "available"},
+            {"id": SERIAL, "platform": "android", "kind": "physical", "model": "Fake-Model",
+             "name": None, "state": "available"},
         ])
 
     def test_device_events_send_the_list_then_each_change(self):
@@ -263,7 +270,8 @@ class ServiceTests(unittest.TestCase):
                     changed = self.next_device_event(r)
         self.assertEqual(changed["errors"], {"ios": "devicectl down"})
         self.assertEqual(changed["devices"], [
-            {"id": SERIAL, "platform": "android", "model": "Fake-Model"},
+            {"id": SERIAL, "platform": "android", "kind": "physical", "model": "Fake-Model",
+             "name": None, "state": "available"},
         ])
 
     def test_device_events_require_the_token(self):
@@ -511,14 +519,34 @@ Name              Hostname   Identifier                         State           
 Server\u2019s iPhone              00008030-000C50D42EE3802E (UDID)   available (paired)   iPhone SE (iPhone12,8)   physical
 Plugged iPhone               00008030-AAAAAAAAAAAAAAAA (UDID)   connected            iPhone 15                physical
 Gone iPhone                  00008030-BBBBBBBBBBBBBBBB (UDID)   unavailable          iPhone 12                physical
+iPhone 17                    C583ED39-9999-4E54-A3CE-6E7EF8AC4491 (UDID)   connected   iPhone 17 (iPhone18,3)       simulated
 """
 
 
 class DeviceListingTests(unittest.TestCase):
     def test_paired_and_connected_phones_are_usable_and_unavailable_is_not(self):
-        # The first row is verbatim output from a real iPhone on macOS 27.
+        # The first row is verbatim output from a real iPhone on macOS 27, the
+        # simulator row verbatim from a booted simulator: listed as a simulator, not here.
         self.assertEqual(controller.parse_devicectl_devices(DEVICECTL_OUTPUT),
                          ["00008030-000C50D42EE3802E", "00008030-AAAAAAAAAAAAAAAA"])
+
+    def test_names_and_models_come_from_the_aligned_columns(self):
+        info = controller.parse_devicectl_names(DEVICECTL_OUTPUT)
+        self.assertEqual(info["00008030-000C50D42EE3802E"],
+                         {"name": "Server\u2019s iPhone", "model": "iPhone SE (iPhone12,8)"})
+        self.assertEqual(info["00008030-AAAAAAAAAAAAAAAA"]["model"], "iPhone 15")
+        self.assertEqual(controller.parse_devicectl_names("no table"), {})
+
+    def test_names_from_real_output_with_a_booted_simulator(self):
+        # Verbatim from macOS 27.2 with the iPhone SE plugged in and a simulator booted.
+        out = (
+            "Name              Hostname   Identifier                                    State       Model                        Reality  \n"
+            "---------------   --------   -------------------------------------------   ---------   --------------------------   ---------\n"
+            "Server\u2019s iPhone              00008030-000C50D42EE3802E (UDID)              connected   iPhone SE (iPhone12,8)       physical \n"
+            "iPhone 17                    C583ED39-9999-4E54-A3CE-6E7EF8AC4491 (UDID)   connected   iPhone 17 (iPhone18,3)       simulated\n")
+        self.assertEqual(controller.parse_devicectl_devices(out), ["00008030-000C50D42EE3802E"])
+        self.assertEqual(controller.parse_devicectl_names(out)["00008030-000C50D42EE3802E"],
+                         {"name": "Server\u2019s iPhone", "model": "iPhone SE (iPhone12,8)"})
 
     def test_hex_usb_android_serial_is_not_mistaken_for_a_udid(self):
         controller._android_serials.update(at=0.0, serials=frozenset())
