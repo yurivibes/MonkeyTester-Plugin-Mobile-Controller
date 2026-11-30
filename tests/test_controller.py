@@ -28,6 +28,7 @@ controller._virtual.avd_home = _NO_AVDS
 controller._virtual.simctl = ["mt-test-no-simctl"]
 
 FAKE_ADB = str(ROOT / "tests" / "fake_adb.py")
+FAKE_AAPT2 = str(ROOT / "tests" / "fake_aapt2.py")
 SERIAL = "10.0.0.9:5555"
 
 
@@ -197,11 +198,13 @@ class ServiceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         os.chmod(FAKE_ADB, os.stat(FAKE_ADB).st_mode | stat.S_IEXEC)
+        os.chmod(FAKE_AAPT2, os.stat(FAKE_AAPT2).st_mode | stat.S_IEXEC)
         cls.tmp = tempfile.TemporaryDirectory()
         cls.adb_log = Path(cls.tmp.name) / "adb.log"
         os.environ["FAKE_ADB_LOG"] = str(cls.adb_log)
         cls.patches = [
             patch.object(controller, "ADB_BIN", FAKE_ADB),
+            patch.object(controller, "AAPT2_BIN", FAKE_AAPT2),
             patch.object(controller, "_streams", android_stream.StreamManager(FAKE_ADB)),
             patch.object(controller, "list_devices", return_value=(["00008030-ABCDEF"], None)),
             patch.object(controller, "appium_ready", return_value=False),
@@ -433,6 +436,45 @@ class ServiceTests(unittest.TestCase):
         self.assertTrue(self.install(self.zip_of({"build/app.apk": apk}))["ok"])
         line = [l for l in self.adb_log.read_text().splitlines() if "install -r -t" in l][-1]
         self.assertTrue(line.rstrip().endswith(".apk"), line)
+
+    def test_install_reports_the_app_id_and_name(self):
+        apk = {"AndroidManifest.xml": b"pkg:com.example.app", "label.txt": b"Example"}
+        self.assertEqual(self.install(self.zip_of(apk)), {
+            "ok": True, "platform": "android", "app_id": "com.example.app", "app_name": "Example"})
+        # also for an .apk inside a zip
+        self.assertEqual(self.install(self.zip_of({"out/app.apk": self.zip_of(apk)}))["app_id"],
+                         "com.example.app")
+
+    def test_unreadable_apk_still_installs_with_a_null_app_id(self):
+        self.assertEqual(self.install(self.zip_of({"AndroidManifest.xml": b"x"})), {
+            "ok": True, "platform": "android", "app_id": None, "app_name": None})
+
+    def test_missing_aapt2_still_installs_with_a_null_app_id(self):
+        apk = {"AndroidManifest.xml": b"pkg:com.example.app"}
+        with patch.object(controller, "AAPT2_BIN", str(Path(self.tmp.name) / "no-aapt2")):
+            body = self.install(self.zip_of(apk))
+        self.assertEqual((body["ok"], body["app_id"], body["app_name"]), (True, None, None))
+        self.assertIn("install -r -t", self.adb_log.read_text())
+
+    def test_ios_device_install_reports_the_bundle_id(self):
+        import plistlib
+        udid = "00008030-ABCDEF"
+        ipa = self.zip_of({"Payload/My.app/Info.plist": plistlib.dumps(
+            {"CFBundleIdentifier": "com.x.my", "CFBundleDisplayName": "My App"})})
+        calls = []
+
+        def fake_devicectl(*args, timeout=None):
+            calls.append(args)
+            return 0, "App installed.", ""
+
+        with patch.object(controller, "devicectl", side_effect=fake_devicectl):
+            req = urllib.request.Request(f"{self.url}/devices/{udid}/apps", ipa,
+                                         {"Content-Type": "application/octet-stream"})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                body = json.loads(r.read())
+        self.assertEqual(body, {"ok": True, "platform": "ios", "app_id": "com.x.my",
+                                "app_name": "My App"})
+        self.assertEqual(calls[0][:4], ("device", "install", "app", "--device"))
 
     def test_zip_without_an_apk_is_rejected(self):
         with self.assertRaises(urllib.error.HTTPError) as caught:

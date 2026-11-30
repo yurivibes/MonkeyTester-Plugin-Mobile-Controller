@@ -58,6 +58,7 @@ field instead of advertising a broken page.
 | `CONTROLLER_TOKEN` | unset | Shared secret. Clients send it as `X-Controller-Token`. Required unless the bind is loopback |
 | `CONTROLLER_MAX_UPLOAD_MB` | `2048` | Largest app upload. Bigger uploads get 413 |
 | `APPIUM_URL` | `http://127.0.0.1:4723` | Appium. The controller spawns Appium only on a loopback host, with `--address` set to it, so the unauthenticated Appium never listens on the LAN |
+| `AAPT2_BIN` | highest-versioned `$ANDROID_HOME/build-tools/*/aapt2` | aapt2, used to read an installed `.apk`'s package name and label for `app_id`/`app_name` (see "Installing apps"). Without it Android installs still work and answer `app_id: null` |
 
 Traffic is plain HTTP and the token is stored in plain text. See [SECURITY.md](SECURITY.md)
 for the threat model and what is not covered.
@@ -86,6 +87,26 @@ for the threat model and what is not covered.
 - **iOS live view:** `GET /devices/<id>/stream` proxies WebDriverAgent's MJPEG stream (about
   15 frames a second). Each iPhone or simulator uses one local port from `IOS_MJPEG_PORT_BASE`
   (9100) upwards, so keep that range free on the Mac. See API.md, "Live stream".
+
+## Installing apps
+
+`POST /devices/<id>/apps` takes the raw file as the body: an `.apk` (or a zip holding one) for
+Android, an `.ipa` (or a zip holding a `.app`) for an iPhone or simulator. On success it answers:
+
+```json
+{"ok": true, "platform": "android", "app_id": "com.example.app", "app_name": "Example"}
+```
+
+- `app_id` is the id to launch or uninstall the app with, read from the uploaded file: iOS
+  `CFBundleIdentifier` from the `.app`'s `Info.plist`; Android `aapt2 dump packagename`.
+- `app_name` is iOS `CFBundleDisplayName` (else `CFBundleName`), or Android's default
+  `application-label` from `aapt2 dump badging`.
+- Either is `null` when it can't be read: no aapt2 (install Android build-tools or set
+  `AAPT2_BIN`), aapt2 failing, a bad `Info.plist`, or an id that isn't a valid bundle id. That
+  never fails the install; the controller logs one line saying why.
+
+Launch the app afterwards with `POST /devices/<id>/actions`
+`{"action": "launch", "bundle_id": "<app_id>"}`. See [API.md](API.md).
 
 See the top of `device_controller.py` for every environment variable.
 

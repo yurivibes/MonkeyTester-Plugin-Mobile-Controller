@@ -381,7 +381,8 @@ class ServiceTests(unittest.TestCase):
                                         "CFBundleSupportedPlatforms": ["iPhoneSimulator"]}))
         status, body = self.request("POST", f"/devices/{SIM}/apps", buf.getvalue(),
                                     {"Content-Type": "application/octet-stream"})
-        self.assertEqual((status, body), (200, {"ok": True, "platform": "ios"}))
+        self.assertEqual((status, body), (200, {"ok": True, "platform": "ios",
+                                                "app_id": "com.x.my", "app_name": None}))
         installs = [c for c in self.f.simctl_calls() if c[0] == "install"]
         self.assertEqual(installs[0][1], SIM)
         self.assertTrue(installs[0][2].endswith("My.app"))

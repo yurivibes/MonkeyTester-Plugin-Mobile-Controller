@@ -58,6 +58,10 @@ Environment:
   DEVICECTL            — devicectl command (default "xcrun devicectl")
   ANDROID_HOME         — Android SDK (default ~/Library/Android/sdk)
   ADB_BIN              — adb binary (default $ANDROID_HOME/platform-tools/adb)
+  AAPT2_BIN            — aapt2 binary, used to read the package name of an
+                         installed .apk (default: the highest-versioned
+                         $ANDROID_HOME/build-tools/*/aapt2). Missing aapt2 only
+                         means POST /devices/<id>/apps answers app_id null
   JAVA_HOME            — JDK for Appium's UiAutomator2 driver (auto-detected)
   IOS_MJPEG_PORT_BASE  — first local port for WDA's MJPEG server (default
                          9100); each iPhone/simulator gets its own port from
@@ -190,6 +194,8 @@ ANDROID_HOME = os.environ.get("ANDROID_HOME", "").strip() or \
     os.path.expanduser("~/Library/Android/sdk")
 ADB_BIN = os.environ.get("ADB_BIN", "").strip() or \
     os.path.join(ANDROID_HOME, "platform-tools", "adb")
+AAPT2_BIN = os.environ.get("AAPT2_BIN", "").strip()
+AAPT2_TIMEOUT_SECS = 60
 JAVA_HOME = os.environ.get("JAVA_HOME", "").strip()
 if not JAVA_HOME and os.path.exists("/usr/libexec/java_home"):
     try:
@@ -1938,7 +1944,8 @@ class Handler(BaseHTTPRequestHandler):
             adb_install_apk(udid, apk_path)
         except RuntimeError as e:
             raise ApiError(502, "install_failed", str(e)) from None
-        return {"ok": True, "platform": "android"}
+        # Read while the work dir (and the .apk in it) still exists.
+        return {"ok": True, "platform": "android", **apk_app_info(apk_path)}
 
     def _handle_app_install(self, udid):
         """Install an .apk (Android), or an .ipa / .zip holding a .app (iOS,
@@ -1965,13 +1972,131 @@ class Handler(BaseHTTPRequestHandler):
         app_dir = find_app_bundle(work_dir / "unpacked")
         if not app_dir or not safe_path_under(work_dir, app_dir):
             raise ApiError(400, "invalid_app", "no .app bundle in archive")
+        # Read now: the caller removes the work dir when the request ends.
+        info = ios_app_info(app_dir)
         if _virtual.is_simulator(udid):
-            return install_on_simulator(udid, app_dir)
+            return {**install_on_simulator(udid, app_dir), **info}
         rc, out, err = devicectl("device", "install", "app",
                                  "--device", udid, str(app_dir), timeout=600)
         if rc != 0:
             raise ApiError(502, "install_failed", describe_install_failure(out, err))
-        return {"ok": True, "platform": "ios"}
+        return {"ok": True, "platform": "ios", **info}
+
+
+APP_NAME_MAX = 200
+
+
+def checked_app_id(value):
+    """The app id if it passes the same rule as validate_bundle_id, else None."""
+    if isinstance(value, str) and BUNDLE_ID.fullmatch(value):
+        return value
+    return None
+
+
+def checked_app_name(value):
+    """A display name: a non-empty string without control characters, else None."""
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    if not value or len(value) > APP_NAME_MAX or any(ord(c) < 32 or ord(c) == 127 for c in value):
+        return None
+    return value
+
+
+def ios_app_info(app_dir):
+    """{app_id, app_name} from a .app's Info.plist; None for anything unreadable.
+    Never raises: a bad plist must not fail the install."""
+    import plistlib
+    try:
+        with open(Path(app_dir) / "Info.plist", "rb") as f:
+            plist = plistlib.load(f)
+        if not isinstance(plist, dict):
+            raise ValueError("Info.plist is not a dictionary")
+    except Exception as e:
+        log(f"[install] could not read Info.plist of {Path(app_dir).name}: {e}")
+        return {"app_id": None, "app_name": None}
+    app_id = checked_app_id(plist.get("CFBundleIdentifier"))
+    if app_id is None:
+        log(f"[install] {Path(app_dir).name}: no valid CFBundleIdentifier in Info.plist")
+    name = checked_app_name(plist.get("CFBundleDisplayName")) or \
+        checked_app_name(plist.get("CFBundleName"))
+    return {"app_id": app_id, "app_name": name}
+
+
+def _version_key(name):
+    """(35, 0, 0) for "35.0.0"; a dir without a leading number sorts first."""
+    m = re.match(r"\d+(?:\.\d+)*", name)
+    return tuple(int(p) for p in m.group().split(".")) if m else ()
+
+
+def find_aapt2(android_home=None, override=None):
+    """AAPT2_BIN if set, else the highest-versioned build-tools/*/aapt2 (by
+    version tuple, so 100.0.0 beats 99.0.0). None when there is none."""
+    override = AAPT2_BIN if override is None else override
+    if override:
+        return override
+    tools = Path(android_home or ANDROID_HOME) / "build-tools"
+    try:
+        dirs = [d for d in tools.iterdir() if d.is_dir()]
+    except OSError:
+        return None
+    for d in sorted(dirs, key=lambda d: (_version_key(d.name), d.name), reverse=True):
+        candidate = d / "aapt2"
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
+def _aapt2_dump(aapt2, what, apk_path):
+    r = subprocess.run([aapt2, "dump", what, str(apk_path)], capture_output=True,
+                       text=True, errors="replace", timeout=AAPT2_TIMEOUT_SECS)
+    if r.returncode != 0:
+        detail = (r.stderr or r.stdout).strip().splitlines()
+        raise RuntimeError(f"aapt2 dump {what} exited {r.returncode}"
+                           + (f": {detail[-1][:200]}" if detail else ""))
+    return r.stdout
+
+
+def parse_aapt2_packagename(stdout):
+    """The first non-empty stdout line of `aapt2 dump packagename`."""
+    for line in (stdout or "").splitlines():
+        if line.strip():
+            return line.strip()
+    return None
+
+
+def parse_aapt2_label(stdout):
+    """X from the `application-label:'X'` line of `aapt2 dump badging` (the
+    default label, not the per-locale application-label-xx lines)."""
+    for line in (stdout or "").splitlines():
+        if line.startswith("application-label:'") and line.rstrip().endswith("'"):
+            return line.rstrip()[len("application-label:'"):-1]
+    return None
+
+
+def apk_app_info(apk_path, aapt2=None):
+    """{app_id, app_name} of an .apk via aapt2; None when aapt2 is missing or
+    fails. Never raises: this must not fail an install that already worked."""
+    aapt2 = aapt2 or find_aapt2()
+    if not aapt2:
+        log("[install] aapt2 not found (set AAPT2_BIN or install Android build-tools); "
+            "app_id is null")
+        return {"app_id": None, "app_name": None}
+    try:
+        raw = parse_aapt2_packagename(_aapt2_dump(aapt2, "packagename", apk_path))
+    except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+        log(f"[install] aapt2 could not read the package name: {e}")
+        return {"app_id": None, "app_name": None}
+    app_id = checked_app_id(raw)
+    if app_id is None:
+        log(f"[install] aapt2 returned an invalid package name: {raw!r:.100}")
+        return {"app_id": None, "app_name": None}
+    try:
+        name = checked_app_name(parse_aapt2_label(_aapt2_dump(aapt2, "badging", apk_path)))
+    except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+        log(f"[install] aapt2 could not read the app label: {e}")
+        name = None
+    return {"app_id": app_id, "app_name": name}
 
 
 def app_platforms(app_dir):
