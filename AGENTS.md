@@ -14,6 +14,16 @@ service, plus Xcode, Appium with the XCUITest driver, Android platform-tools and
 `python3 -m unittest discover tests`. They need ffmpeg with libx264 and use `tests/fake_adb.py`
 instead of a phone; iOS paths that need Appium are mocked.
 
+## App install contract
+`POST /devices/<id>/apps` answers `{ok, platform, app_id, app_name}`; MonkeyTester's viewer
+launches the app with `app_id`, so keep both keys. `app_id` comes from the uploaded file (iOS
+`CFBundleIdentifier` in the `.app`'s `Info.plist`; Android `aapt2 dump packagename`, aapt2 from
+`AAPT2_BIN` or the highest-versioned `$ANDROID_HOME/build-tools/*/aapt2`) and must pass the
+`validate_bundle_id` rule. `app_name` is `CFBundleDisplayName`/`CFBundleName` or aapt2's
+`application-label`. Read them before the work dir is removed. A missing aapt2, an aapt2 error or
+a bad plist gives `null` and one log line, never a failed install. Tests: `tests/test_app_info.py`
+with `tests/fake_aapt2.py`.
+
 ## Hosting and review workflow
 This repo isn't tied to one code host: it can live on GitHub, Gitea/Forgejo, GitLab, Bitbucket or a
 mirror. Find the host from the remote you were asked to work against (`git remote -v`, usually
