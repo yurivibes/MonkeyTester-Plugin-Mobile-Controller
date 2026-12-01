@@ -46,7 +46,7 @@ Branch on `code`. `message` is for people and can change.
 | `POST /devices/<id>/boot` | Boots a simulator/emulator and returns `{ok}` once it is ready. 400 `not_virtual` for a phone |
 | `POST /devices/<id>/shutdown` | Shuts a simulator/emulator down (also one this service didn't boot). Returns `{ok}` |
 | `POST /devices/<id>/actions` | `{action, ...}`, see below. Returns `{ok, value}` |
-| `POST /devices/<id>/apps` | Raw `.ipa`, `.apk` or zip body installs it. Returns `{ok, platform}` |
+| `POST /devices/<id>/apps` | Raw `.ipa`, `.apk` or zip body installs it. Returns `{ok, platform, app_id, app_name}`. `app_id` is the installed app's id (iOS `CFBundleIdentifier` from the `.app`'s `Info.plist`, Android `aapt2 dump packagename`), checked against the bundle-id rule; `app_name` is iOS `CFBundleDisplayName` or `CFBundleName`, Android's `application-label`. Either is `null` when it can't be read (no aapt2, aapt2 error, bad plist, invalid id); that never fails the install. Pass `app_id` as `bundle_id` to the `launch` action |
 | `DELETE /devices/<id>/apps/<bundle_id>` | Uninstalls. Returns `{ok}` |
 | `POST /devices/<id>/recordings` | Body `{time_limit?, fps?, codec?}` starts recording and returns `{ok, token, replaced}`. `time_limit` applies to Android; `fps` and `codec` to iOS. One recording per device: starting one while an earlier recording on that device was never stopped (its run died) stops the earlier one first and lists its token in `replaced`; that video stays downloadable. Android records with `screenrecord` writing the MP4 on the phone (no length limit, idle stretches keep their real length), separately from the live stream, so the two can run at once |
 | `POST /recordings/<token>/stop` | Finishes it. Returns `{ok}`. Stopping twice is fine |

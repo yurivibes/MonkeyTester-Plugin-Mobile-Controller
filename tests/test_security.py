@@ -465,7 +465,9 @@ class HttpSecurityTests(unittest.TestCase):
         with patch.object(controller, "devicectl", return_value=(0, "", "")) as devicectl:
             status, body = self.request("POST", f"/devices/{UDID}/apps",
                                         zip_of({"Payload/A.app/Info.plist": b"x"}))
-        self.assertEqual((status, body), (200, {"ok": True, "platform": "ios"}))
+        # Info.plist "x" is unreadable: the install still succeeds, with null ids.
+        self.assertEqual((status, body), (200, {"ok": True, "platform": "ios",
+                                                "app_id": None, "app_name": None}))
         args = devicectl.call_args.args
         self.assertEqual(args[:5], ("device", "install", "app", "--device", UDID))
         self.assertTrue(args[5].endswith("A.app"))

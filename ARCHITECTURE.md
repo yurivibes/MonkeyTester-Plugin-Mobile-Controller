@@ -26,6 +26,8 @@ Clients are the viewer and test runner in MonkeyTester. The API is the only coup
 | `ios_stream.py` | Reads WebDriverAgent's MJPEG stream into bare JPEGs, and the screenshot-polling fallback |
 | `docs_page.py` | Renders README.md as the `GET /docs` HTML page. Shared verbatim by every MonkeyTester plugin; don't edit this copy |
 | `tests/fake_adb.py` | Stand-in for adb that serves real PNG and H.264 |
+| `tests/fake_aapt2.py` | Stand-in for aapt2 `dump packagename` / `dump badging` |
+| `tests/test_app_info.py` | `app_id`/`app_name` on install: Info.plist read, aapt2 lookup and parsing |
 | `tests/fake_simctl.py` | Stand-in for `xcrun simctl` that keeps simulator state in a JSON file |
 | `tests/test_ios_stream.py` | The iOS stream (MJPEG parsing, a fake WDA MJPEG server, the fallback, session caps) and the iOS long-press |
 | `tests/test_virtual_devices.py` | Simulator/AVD listing, boot, idle shutdown, limits, and their HTTP routes |
@@ -55,6 +57,12 @@ Every request goes through `Handler._dispatch`, which:
 Bodies need a `Content-Length` within the limit (JSON 1 MiB, uploads `CONTROLLER_MAX_UPLOAD_MB`),
 otherwise 413 is sent before the body is read. Chunked bodies get 411. Uploads are streamed into
 a private per-request work directory, which is deleted before the reply.
+
+An app install reads the app's id and name from that work directory before it is deleted: the
+`.app`'s `Info.plist` with `plistlib` (iOS), or `aapt2 dump packagename` / `dump badging` on the
+`.apk` (Android; `AAPT2_BIN`, else the highest-versioned `$ANDROID_HOME/build-tools/*/aapt2`).
+Ids go through the same rule as `validate_bundle_id`. Anything unreadable becomes `null` with
+one log line; it never fails an install that adb or devicectl already finished.
 
 A stream sends its headers only once it has its first frame, so a failure to reach the device is
 still a JSON error. After that, a failure can only close the connection, so it's logged.
