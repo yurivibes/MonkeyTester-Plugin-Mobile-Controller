@@ -23,7 +23,7 @@ Branch on `code`. `message` is for people and can change.
 
 | Status | Codes | Meaning |
 |---|---|---|
-| 400 | `invalid_request`, `unknown_action`, `invalid_app`, `not_virtual` | The request is wrong. Retrying won't help |
+| 400 | `invalid_request`, `unknown_action`, `invalid_app`, `not_virtual`, `unsupported_platform` (`back`/`recents` on iOS) | The request is wrong. Retrying won't help |
 | 401 | `unauthorized` | Missing or wrong token |
 | 404 | `not_found`, `recording_not_found`, `stream_unsupported` | No such route or recording, or the device can't do this (`stream_unsupported`: an iOS stream with neither a WebDriverAgent MJPEG stream nor ffmpeg on the Mac) |
 | 409 | `device_locked`, `capacity_exceeded` | The device's state prevents this right now, or booting one more simulator/emulator would pass `VIRTUAL_MAX_BOOTED` |
@@ -160,6 +160,10 @@ auto-detection. A missing or malformed parameter returns 400 without touching th
 | `terminate` | `bundle_id` | |
 | `clear-data` | `bundle_id` | Android only; iOS returns `value: {skipped}` because data can't be cleared there |
 | `unlock` | | Wakes the device; returns `device_locked` on iOS if a passcode is required |
+| `home` | | Leave the app: Android `input keyevent 3`, iOS `mobile: pressButton home`. MonkeyTester's `MOBILE: HOME` step |
+| `back` | | Android back button (`input keyevent 4`). **Android only**: iOS returns 400 `unsupported_platform`. `MOBILE: BACK` |
+| `recents` | | Android app switcher (`input keyevent 187`). **Android only**: iOS returns 400 `unsupported_platform` (WDA can't double-press Home fast enough to open the App Switcher). `MOBILE: RECENTS` |
+| `swipe-back` | | Edge swipe back: from x=2 px at mid-height to 70% of the width in 300 ms. Android sizes it with `wm size` and sends `input swipe`; iOS sizes it from a screenshot (cached per device) and sends W3C pointer actions in points. Android gesture navigation and iOS navigation stacks treat it as Back (Android 3-button navigation ignores it). `MOBILE: SWIPE_BACK` |
 
 ## Migrating from version 1
 
