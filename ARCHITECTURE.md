@@ -29,7 +29,7 @@ Clients are the viewer and test runner in MonkeyTester. The API is the only coup
 | `tests/fake_aapt2.py` | Stand-in for aapt2 `dump packagename` / `dump badging` |
 | `tests/test_app_info.py` | `app_id`/`app_name` on install: Info.plist read, aapt2 lookup and parsing |
 | `tests/fake_simctl.py` | Stand-in for `xcrun simctl` that keeps simulator state in a JSON file |
-| `tests/test_ios_stream.py` | The iOS stream (MJPEG parsing, a fake WDA MJPEG server, the fallback, session caps) and the iOS long-press |
+| `tests/test_ios_stream.py` | The iOS stream (MJPEG parsing, a fake WDA MJPEG server, the fallback, session caps) and the iOS long-press, the iOS `home`/`back`/`recents`/`swipe-back` actions |
 | `tests/test_virtual_devices.py` | Simulator/AVD listing, boot, idle shutdown, limits, and their HTTP routes |
 | `tests/test_security.py` | Bind/token rule, auth, validators, traversal, size limits, upload cleanup, `/docs` |
 | `tests/test_docs_page.py` | The shared README renderer (copied with `docs_page.py`) |

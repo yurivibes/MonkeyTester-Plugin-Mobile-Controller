@@ -272,6 +272,33 @@ class IosLongPressTests(unittest.TestCase):
         self.assertIn("skipped", result)
 
 
+class IosMobileSystemActionTests(unittest.TestCase):
+    def test_back_and_recents_are_refused_on_ios(self):
+        for name in ("back", "recents"):
+            with self.assertRaises(controller.ApiError) as caught:
+                controller.do_action(UDID, name, {"platform": "ios"})
+            self.assertEqual((caught.exception.status, caught.exception.code),
+                             (400, "unsupported_platform"))
+            self.assertIn("Android only", str(caught.exception))
+
+    def test_home_presses_the_home_button(self):
+        with patch.object(controller, "mobile", return_value=None) as mobile:
+            controller.do_action(UDID, "home", {"platform": "ios"})
+        mobile.assert_called_once_with(UDID, "mobile: pressButton", {"name": "home"}, timeout=15)
+
+    def test_swipe_back_is_an_edge_swipe_in_points(self):
+        controller._screen_sizes.pop(UDID, None)
+        with patch.object(controller, "screen_size", return_value=(750, 1334)) as size, \
+                patch.object(controller, "screen_scale", return_value=2.0), \
+                patch.object(controller, "w3c_swipe", return_value=None) as swipe:
+            controller.do_action(UDID, "swipe-back", {"platform": "ios"})
+            controller.do_action(UDID, "swipe-back", {"platform": "ios"})
+        # 750x1334 px: (2, 667) -> (525, 667) px = (1, 334) -> (262, 334) pt.
+        swipe.assert_called_with(UDID, 1, 334, 262, 334, ms=300)
+        size.assert_called_once_with(UDID)  # cached after the first swipe
+        controller._screen_sizes.pop(UDID, None)
+
+
 class IosStreamServiceTests(unittest.TestCase):
     """GET /devices/<udid>/stream on the real HTTP service, Appium mocked."""
 

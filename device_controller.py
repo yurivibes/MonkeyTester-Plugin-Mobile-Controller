@@ -764,6 +764,16 @@ def screen_size(udid):
     return png_size(screenshot_png(udid))
 
 
+_screen_sizes = {}  # udid -> (width, height) in device pixels
+
+
+def ios_screen_size(udid):
+    """screen_size, cached: one screenshot per device instead of one per swipe."""
+    if udid not in _screen_sizes:
+        _screen_sizes[udid] = screen_size(udid)
+    return _screen_sizes[udid]
+
+
 def screen_scale(udid):
     """Points-to-pixels factor. Cached: it never changes and a tap needs it each time."""
     if udid not in _screen_scales:
@@ -1227,7 +1237,21 @@ def parse_launch_component(resolve_activity_output, package_name):
     return f"{package_name}/.MainActivity"
 
 
+def swipe_back_points(width, height):
+    """(x1, y1, x2, y2) of the edge swipe back on a width x height screen."""
+    y = height // 2
+    return SWIPE_BACK_START_PX, y, int(width * SWIPE_BACK_END_FRACTION), y
+
+
 def android_action(serial, action, params):
+    if action in ANDROID_KEYCODES:
+        adb(serial, "shell", "input", "keyevent", ANDROID_KEYCODES[action])
+        return {"ok": True}
+    if action == "swipe-back":
+        x1, y1, x2, y2 = swipe_back_points(*adb_screen_size(serial))
+        adb(serial, "shell", "input", "swipe", str(x1), str(y1), str(x2), str(y2),
+            str(SWIPE_BACK_MS), timeout=60)
+        return {"ok": True}
     if action == "tap":
         adb(serial, "shell", "input", "tap",
             str(int(params["x"])), str(int(params["y"])))
@@ -1360,7 +1384,23 @@ ACTION_PARAMS = {
     "clear-data": ("bundle_id",),
     "unlock": (),
     "long-press": ("x", "y"),
+    # Mobile system actions (the runner's `MOBILE:` steps and the Devices page
+    # buttons). The controller owns how each platform does them.
+    "home": (),
+    "back": (),
+    "recents": (),
+    "swipe-back": (),
 }
+# Android only: an iPhone has no back button, and WDA can't double-press Home
+# fast enough to open the App Switcher (each press blocks ~0.5 s).
+ANDROID_ONLY_ACTIONS = ("back", "recents")
+ANDROID_KEYCODES = {"home": "3", "back": "4", "recents": "187"}
+# Edge swipe back: from SWIPE_BACK_START_PX at mid-height to
+# SWIPE_BACK_END_FRACTION of the width, in SWIPE_BACK_MS. Android gesture
+# navigation and iOS navigation stacks treat it as Back.
+SWIPE_BACK_START_PX = 2
+SWIPE_BACK_END_FRACTION = 0.7
+SWIPE_BACK_MS = 300
 LONG_PRESS_DEFAULT_MS = 800
 LONG_PRESS_MS_RANGE = (50, 10000)  # the same range swipe is clamped to on Android
 _INTEGER_PARAMS = ("x", "y", "x1", "y1", "x2", "y2", "code", "count", "duration_ms")
@@ -1426,6 +1466,16 @@ def do_action(udid, action, params):
         return {"skipped": "iOS cannot clear app data; uninstall the app instead"}
     if action == "dismiss-keyboard":
         return mobile(udid, "mobile: hideKeyboard", {}, timeout=15)
+    if action in ANDROID_ONLY_ACTIONS:
+        raise ApiError(400, "unsupported_platform",
+                       f"{action} is Android only (iOS has no {action} button)")
+    if action == "home":
+        return mobile(udid, "mobile: pressButton", {"name": "home"}, timeout=15)
+    if action == "swipe-back":
+        x1, y1, x2, y2 = swipe_back_points(*ios_screen_size(udid))
+        x1, y1 = px_to_pt(udid, x1, y1)
+        x2, y2 = px_to_pt(udid, x2, y2)
+        return w3c_swipe(udid, x1, y1, x2, y2, ms=SWIPE_BACK_MS)
     if action == "keyevent":
         code = str(params.get("code", ""))
         if code == "3":

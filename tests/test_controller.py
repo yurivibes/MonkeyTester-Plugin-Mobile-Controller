@@ -355,6 +355,16 @@ class ServiceTests(unittest.TestCase):
             self.assertEqual((status, error["code"]), (400, "invalid_request"), bad)
         self.assertNotIn("input swipe", self.adb_log.read_text())
 
+    def test_mobile_system_actions_on_android(self):
+        for name, code in (("home", 3), ("back", 4), ("recents", 187)):
+            self.assertEqual(self.action(name), {"ok": True, "value": {"ok": True}})
+            self.assertIn(f"input keyevent {code}", self.adb_log.read_text())
+
+    def test_swipe_back_is_an_edge_swipe_sized_from_wm_size(self):
+        self.action("swipe-back")
+        # fake adb: 1080x2400 -> x=2 at mid-height to 70% of the width.
+        self.assertIn("input swipe 2 1200 756 1200 300", self.adb_log.read_text())
+
     def test_keyevent_187_opens_recents_on_android(self):
         self.action("keyevent", code=187)
         self.assertIn("input keyevent 187", self.adb_log.read_text())
