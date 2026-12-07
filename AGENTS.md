@@ -24,6 +24,16 @@ launches the app with `app_id`, so keep both keys. `app_id` comes from the uploa
 a bad plist gives `null` and one log line, never a failed install. Tests: `tests/test_app_info.py`
 with `tests/fake_aapt2.py`.
 
+## Device checks contract
+`GET /devices` entries in state `available`/`booted` carry `check: {status: ok|locked|error,
+reason}` (API.md, "Device checks"); MonkeyTester's Build & Test colours its state box from it,
+the runner ignores it. Keep `state` unchanged and the check additive. Checks are cheap probes only
+(`devicectl device info lockState`, adb `dumpsys window` keyguard lines, booted simulators always
+`ok`; booted AVDs via their `emulator-<port>` serial), never Appium/WDA. They run in the
+background (`DeviceChecks`, one per device at a time, cached `DEVICE_CHECK_TTL_SECS`) and must
+never block the listing. Tests: `DeviceCheckTests` in `tests/test_controller.py`; the keyguard
+output comes from `tests/fake_adb.py` (`FAKE_ADB_KEYGUARD`).
+
 ## Hosting and review workflow
 This repo isn't tied to one code host: it can live on GitHub, Gitea/Forgejo, GitLab, Bitbucket or a
 mirror. Find the host from the remote you were asked to work against (`git remote -v`, usually
