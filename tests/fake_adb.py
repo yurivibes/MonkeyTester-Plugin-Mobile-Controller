@@ -113,6 +113,17 @@ def main(argv):
         with open(sdcard(args[3]), "w") as f:
             f.write(WINDOW_XML)
         print(f"UI hierchary dumped to: {args[3]}")
+    elif "dumpsys window" in joined:
+        # The keyguard lines `dumpsys window | grep -E ...` keeps, as on a moto g;
+        # $FAKE_ADB_KEYGUARD picks the lock state (unlocked by default).
+        state = os.environ.get("FAKE_ADB_KEYGUARD", "unlocked")
+        if state == "offline":
+            print("adb: device offline", file=sys.stderr)
+            return 1
+        showing = "true" if state == "locked" else "false"
+        dreaming = "true" if state == "dreaming" else "false"
+        print(f"    mIsShowing={showing}\n"
+              f"    mShowingDream={dreaming} mDreamingLockscreen={dreaming} mDreamingSleepToken=null")
     elif "getprop" in joined:
         print("Fake-Model")
     elif "wm size" in joined:

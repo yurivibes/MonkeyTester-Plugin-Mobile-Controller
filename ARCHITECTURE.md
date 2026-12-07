@@ -92,6 +92,7 @@ The server uses one thread per request.
 | Starting Appium | One lock, so two devices can't both start it |
 | Recordings | One lock. The device is claimed before the slow start call, so two starts can't both succeed |
 | Device list | Shared for 1 second, so event subscribers don't each run `devicectl` and `adb` every poll |
+| Device checks | One lock around the per-device results and the set of checks in flight, so a device has at most one background `devicectl`/`adb` check at a time; results are reused for 10 seconds |
 | Android capture | One per device, reference counted, in `android_stream.py` |
 | iOS stream | One connection to WebDriverAgent's MJPEG server per viewer (it serves several). MJPEG ports are handed out under one lock, one per device for the life of the process |
 

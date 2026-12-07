@@ -37,7 +37,7 @@ Branch on `code`. `message` is for people and can change.
 |---|---|
 | `GET /health` | `{ok, service, api_version, appium, adb, simctl, emulator, recordings, docs?}`. `simctl` and `emulator` say whether those tools are installed. Needs no token, doesn't touch any device, and answers quickly, so use it for readiness checks. `docs` is `"/docs"` when README.md is readable, and is omitted otherwise |
 | `GET /docs` | README.md rendered as a self-contained HTML page (`text/html; charset=utf-8`, strict `Content-Security-Policy`, `Cache-Control: no-store`). Needs the token like every other route. 404 `not_found` if README.md can't be read. The MonkeyTester viewer shows it via its `/plugins/docs/<name>` link |
-| `GET /devices` | `{devices: [{id, platform, kind, model, name, state}], errors: {ios?, android?, simulators?, emulators?}}`. Always 200: one platform failing leaves the other listed, with the reason in `errors`. `kind` is `physical`, `simulator` or `emulator`. `state` is `available` for a phone and `shutdown`, `booting` or `booted` for a simulator/emulator. `name` is the iPhone's name from `devicectl` or the simulator/AVD name (`null` on Android phones); `model` is the iPhone's model from `devicectl`, the simulator's device type, the AVD's `hw.device.name`, or the Android phone's `ro.product.model` |
+| `GET /devices` | `{devices: [{id, platform, kind, model, name, state, check?}], errors: {ios?, android?, simulators?, emulators?}}`. Always 200: one platform failing leaves the other listed, with the reason in `errors`. `kind` is `physical`, `simulator` or `emulator`. `state` is `available` for a phone and `shutdown`, `booting` or `booted` for a simulator/emulator. `name` is the iPhone's name from `devicectl` or the simulator/AVD name (`null` on Android phones); `model` is the iPhone's model from `devicectl`, the simulator's device type, the AVD's `hw.device.name`, or the Android phone's `ro.product.model`. `check` is described under "Device checks" below |
 | `GET /devices/events` | Device list changes, see below |
 | `GET /devices/<id>/frame` | One PNG screenshot |
 | `GET /devices/<id>/screen` | `{width, height, scale}`. `width`/`height` in device pixels; `scale` is pixels per point (iOS, from `mobile: deviceScreenInfo`) or per dp (Android, `wm density` / 160, the override density when one is set) |
@@ -124,6 +124,27 @@ Elements are listed in tree order, parents before children.
 |---|---|---|---|
 | Android | `uiautomator dump`. Only nodes on screen are dumped; nodes with no area are dropped | `resource-id` without any `<pkg>:id/` prefix. A Compose `testTag` shows up here when the root sets `testTagsAsResourceId = true` | `text`, else `content-desc` |
 | iOS | Appium page source, elements with `visible="true"`. Points are multiplied by `scale` and rounded | `name`, which is the accessibility identifier when one is set (Compose Multiplatform puts the `testTag` there) | `label` |
+
+## Device checks
+
+Each `GET /devices` entry whose `state` is `available` (a phone) or `booted` (a
+simulator/emulator) gains `check: {status, reason}` once the device has been checked;
+`shutdown` and `booting` entries never have one. `state` itself is unchanged, so a client
+that ignores `check` sees the same list as before.
+
+| `status` | Meaning | `reason` |
+|---|---|---|
+| `ok` | The device can be driven | `""` |
+| `locked` | iPhone: `devicectl device info lockState` reports `passcodeRequired: true`. Android phone or emulator: `dumpsys window` shows `mIsShowing=true` or `mDreamingLockscreen=true` | `passcode lock` or `lock screen showing` |
+| `error` | The check itself failed: devicectl exited non-zero, timed out or wrote unreadable JSON; adb failed or timed out | devicectl's stderr, or `adb: <message>` (e.g. `adb: device offline`), at most 200 characters |
+
+Booted iOS simulators are always `ok` (they don't lock). A booted AVD (`avd-<name>`) is
+checked through its running `emulator-<port>` serial. Checks never use Appium or
+WebDriverAgent and never slow the listing down: each result is reused for 10 seconds
+(`DEVICE_CHECK_TTL_SECS`); an older or missing result starts one background check per device
+(at most one at a time, each limited to 8 seconds) while the listing returns the last result,
+or no `check` before the first one finishes. A changed result shows up in the next listing,
+so `GET /devices/events` sends it as a change.
 
 ## Device events
 
