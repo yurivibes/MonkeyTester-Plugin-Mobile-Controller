@@ -30,6 +30,7 @@ controller._virtual.simctl = ["mt-test-no-simctl"]
 FAKE_ADB = str(ROOT / "tests" / "fake_adb.py")
 FAKE_AAPT2 = str(ROOT / "tests" / "fake_aapt2.py")
 SERIAL = "10.0.0.9:5555"
+REAL_ADD_CHECKS = controller.add_checks
 
 
 class ArchiveTests(unittest.TestCase):
@@ -209,6 +210,9 @@ class ServiceTests(unittest.TestCase):
             patch.object(controller, "list_devices", return_value=(["00008030-ABCDEF"], None)),
             patch.object(controller, "appium_ready", return_value=False),
             patch.object(controller, "TOKEN", ""),
+            # Device checks run in the background; their own tests are in
+            # DeviceCheckTests and test_devices_gain_a_check_once_probed.
+            patch.object(controller, "add_checks", side_effect=lambda devices, running=None: devices),
         ]
         for p in cls.patches:
             p.start()
@@ -262,6 +266,30 @@ class ServiceTests(unittest.TestCase):
             {"id": SERIAL, "platform": "android", "kind": "physical", "model": "Fake-Model",
              "name": None, "state": "available"},
         ])
+
+    def test_devices_gain_a_check_once_probed(self):
+        def fake_devicectl(*args, timeout=None, quiet=False):
+            path = args[args.index("--json-output") + 1]
+            Path(path).write_text(json.dumps({"result": {"passcodeRequired": True}}))
+            return 0, "", ""
+        checks = controller.DeviceChecks()
+        with patch.object(controller, "add_checks", REAL_ADD_CHECKS), \
+                patch.object(controller, "_checks", checks), \
+                patch.object(controller, "devicectl", side_effect=fake_devicectl), \
+                patch.object(controller, "DEVICE_SNAPSHOT_TTL_SECS", 0):
+            first = json.loads(self.get("/devices"))["devices"]
+            deadline = time.monotonic() + 10
+            while True:
+                devices = json.loads(self.get("/devices"))["devices"]
+                if all("check" in d for d in devices) or time.monotonic() > deadline:
+                    break
+                time.sleep(0.05)
+        self.assertTrue(all("check" not in d for d in first))  # never waits for a probe
+        self.assertEqual({d["id"]: d.get("check") for d in devices}, {
+            "00008030-ABCDEF": {"status": "locked", "reason": "passcode lock"},
+            SERIAL: {"status": "ok", "reason": ""},
+        })
+        self.assertEqual(devices[1]["state"], "available")  # existing fields unchanged
 
     def test_device_events_send_the_list_then_each_change(self):
         with patch.object(controller, "DEVICE_EVENTS_POLL_SECS", 0.01), \
@@ -595,6 +623,176 @@ Plugged iPhone               00008030-AAAAAAAAAAAAAAAA (UDID)   connected       
 Gone iPhone                  00008030-BBBBBBBBBBBBBBBB (UDID)   unavailable          iPhone 12                physical
 iPhone 17                    C583ED39-9999-4E54-A3CE-6E7EF8AC4491 (UDID)   connected   iPhone 17 (iPhone18,3)       simulated
 """
+
+
+class DeviceCheckTests(unittest.TestCase):
+    """GET /devices `check`: the probes, the cache, and which entries get one."""
+
+    UDID = "00008030-000C50D42EE3802E"
+
+    @staticmethod
+    def devicectl_writing(payload, rc=0, err=""):
+        calls = []
+
+        def fake(*args, timeout=None, quiet=False):
+            calls.append((args, timeout))
+            if payload is not None:
+                path = args[args.index("--json-output") + 1]
+                Path(path).write_text(payload if isinstance(payload, str) else json.dumps(payload))
+            return rc, "", err
+        return fake, calls
+
+    def ios(self, payload, rc=0, err=""):
+        fake, calls = self.devicectl_writing(payload, rc, err)
+        with patch.object(controller, "devicectl", side_effect=fake):
+            return controller.ios_lock_check(self.UDID), calls
+
+    def test_ios_unlocked_is_ok(self):
+        # The shape real devicectl writes for the iPhone SE on the Mac.
+        check, calls = self.ios({"result": {"deviceIdentifier": "X", "passcodeRequired": False,
+                                            "unlockedSinceBoot": True}})
+        self.assertEqual(check, {"status": "ok", "reason": ""})
+        args, timeout = calls[0]
+        self.assertEqual(args[:5], ("device", "info", "lockState", "--device", self.UDID))
+        self.assertEqual(timeout, controller.DEVICE_CHECK_TIMEOUT_SECS)
+
+    def test_ios_passcode_required_is_locked(self):
+        check, _ = self.ios({"result": {"passcodeRequired": True, "unlockedSinceBoot": True}})
+        self.assertEqual(check, {"status": "locked", "reason": "passcode lock"})
+
+    def test_ios_devicectl_failure_is_an_error_with_its_trimmed_stderr(self):
+        check, _ = self.ios(None, rc=1, err="ERROR: The device is not connected.\n" + "x" * 500)
+        self.assertEqual(check["status"], "error")
+        self.assertTrue(check["reason"].startswith("ERROR: The device is not connected. xx"))
+        self.assertEqual(len(check["reason"]), controller.DEVICE_CHECK_REASON_MAX)
+
+    def test_ios_timeout_is_an_error(self):
+        # devicectl() turns a TimeoutExpired into rc 1 with the message.
+        check, _ = self.ios(None, rc=1, err="Command '['xcrun']' timed out after 8 seconds")
+        self.assertEqual(check, {"status": "error",
+                                 "reason": "Command '['xcrun']' timed out after 8 seconds"})
+
+    def test_ios_unreadable_json_is_an_error(self):
+        for payload in ("not json", {"result": {}}, None):
+            check, _ = self.ios(payload)
+            self.assertEqual(check["status"], "error", payload)
+            self.assertIn("lockState output unreadable", check["reason"])
+
+    def android(self, keyguard):
+        with patch.object(controller, "ADB_BIN", FAKE_ADB), \
+                patch.dict(os.environ, {"FAKE_ADB_KEYGUARD": keyguard}):
+            return controller.android_lock_check("ZA2235GDS8")
+
+    def test_android_lock_states(self):
+        os.chmod(FAKE_ADB, os.stat(FAKE_ADB).st_mode | stat.S_IEXEC)
+        self.assertEqual(self.android("unlocked"), {"status": "ok", "reason": ""})
+        self.assertEqual(self.android("locked"), {"status": "locked", "reason": "lock screen showing"})
+        self.assertEqual(self.android("dreaming"), {"status": "locked", "reason": "lock screen showing"})
+        self.assertEqual(self.android("offline"), {"status": "error", "reason": "adb: device offline"})
+
+    def test_android_runs_the_keyguard_grep_on_the_serial(self):
+        with patch.object(controller.subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, "mIsShowing=false\n", "")
+            self.assertEqual(controller.android_lock_check("emulator-5554")["status"], "ok")
+        cmd = run.call_args[0][0]
+        self.assertEqual(cmd[1:4], ["-s", "emulator-5554", "shell"])
+        self.assertEqual(cmd[4], "dumpsys window | grep -E 'mIsShowing=|mDreamingLockscreen='")
+        self.assertEqual(run.call_args[1]["timeout"], controller.DEVICE_CHECK_TIMEOUT_SECS)
+
+    def test_android_timeout_and_missing_adb_are_errors(self):
+        with patch.object(controller.subprocess, "run",
+                          side_effect=subprocess.TimeoutExpired("adb", 8)):
+            self.assertEqual(controller.android_lock_check("S", timeout=8),
+                             {"status": "error", "reason": "adb: timed out after 8s"})
+        with patch.object(controller, "ADB_BIN", "/nonexistent/adb"):
+            check = controller.android_lock_check("S")
+        self.assertEqual(check["status"], "error")
+        self.assertIn("adb: not found", check["reason"])
+
+    @staticmethod
+    def wait_for(fn, timeout=5):
+        deadline = time.monotonic() + timeout
+        while not fn():
+            if time.monotonic() > deadline:
+                raise AssertionError("timed out")
+            time.sleep(0.01)
+
+    def test_probes_never_block_and_run_once_per_device(self):
+        release = threading.Event()
+        calls = []
+
+        def slow(target):
+            calls.append(target)
+            release.wait(5)
+            return {"status": "locked", "reason": "passcode lock"}
+        checks = controller.DeviceChecks(ttl=60, probes={"ios": slow})
+        started = time.monotonic()
+        self.assertIsNone(checks.get("U", "ios", "U"))
+        self.assertIsNone(checks.get("U", "ios", "U"))
+        self.assertLess(time.monotonic() - started, 0.5)
+        self.wait_for(lambda: calls)
+        self.assertEqual(calls, ["U"])  # one in flight, not two
+        release.set()
+        self.wait_for(lambda: checks.get("U", "ios", "U") is not None)
+        self.assertEqual(checks.get("U", "ios", "U"), {"status": "locked", "reason": "passcode lock"})
+        time.sleep(0.05)
+        self.assertEqual(calls, ["U"])  # fresh result is reused, no new probe
+
+    def test_a_stale_result_is_served_while_it_is_rechecked(self):
+        results = iter([{"status": "ok", "reason": ""}, {"status": "error", "reason": "adb: x"}])
+        checks = controller.DeviceChecks(ttl=0, probes={"android": lambda serial: next(results)})
+        checks.get("S", "android", "S")
+        self.wait_for(lambda: checks.get("S", "android", "S") is not None)
+        # The first result is stale at once (ttl 0): it is returned and a recheck starts.
+        self.wait_for(lambda: checks.get("S", "android", "S")["status"] == "error")
+
+    def test_a_crashing_probe_is_an_error(self):
+        def boom(target):
+            raise RuntimeError("kaput")
+        checks = controller.DeviceChecks(probes={"ios": boom})
+        checks.get("U", "ios", "U")
+        self.wait_for(lambda: checks.get("U", "ios", "U") is not None)
+        self.assertEqual(checks.get("U", "ios", "U"), {"status": "error", "reason": "kaput"})
+
+    def test_entries_that_get_a_check(self):
+        probed = []
+
+        def probe(target):
+            probed.append(target)
+            return {"status": "ok", "reason": ""}
+        checks = controller.DeviceChecks(probes={"ios": probe, "android": probe})
+        devices = [
+            {"id": "U1", "platform": "ios", "kind": "physical", "state": "available"},
+            {"id": "R58N", "platform": "android", "kind": "physical", "state": "available"},
+            {"id": "SIM-BOOTED", "platform": "ios", "kind": "simulator", "state": "booted"},
+            {"id": "SIM-OFF", "platform": "ios", "kind": "simulator", "state": "shutdown"},
+            {"id": "SIM-UP", "platform": "ios", "kind": "simulator", "state": "booting"},
+            {"id": "avd-Pixel", "platform": "android", "kind": "emulator", "state": "booted"},
+            {"id": "avd-Off", "platform": "android", "kind": "emulator", "state": "shutdown"},
+            {"id": "avd-Up", "platform": "android", "kind": "emulator", "state": "booting"},
+        ]
+        running = {"Pixel": "emulator-5556"}
+        first = controller.add_checks([dict(d) for d in devices], running, checks)
+        # Only the booted simulator has one before any probe finished.
+        self.assertEqual({d["id"] for d in first if "check" in d}, {"SIM-BOOTED"})
+        self.wait_for(lambda: len(probed) == 3)
+        self.assertEqual(sorted(probed), ["R58N", "U1", "emulator-5556"])  # the AVD via its serial
+        self.wait_for(lambda: len([d for d in controller.add_checks(
+            [dict(d) for d in devices], running, checks) if "check" in d]) == 4)
+        later = controller.add_checks([dict(d) for d in devices], running, checks)
+        self.assertEqual({d["id"] for d in later if "check" in d},
+                         {"U1", "R58N", "SIM-BOOTED", "avd-Pixel"})
+        for d in later:
+            self.assertEqual(d["state"], next(x["state"] for x in devices if x["id"] == d["id"]))
+        self.assertEqual(len(probed), 3)  # cached within the TTL
+
+    def test_results_of_gone_devices_are_dropped(self):
+        checks = controller.DeviceChecks(probes={"ios": lambda t: {"status": "ok", "reason": ""}})
+        dev = {"id": "U1", "platform": "ios", "kind": "physical", "state": "available"}
+        controller.add_checks([dict(dev)], {}, checks)
+        self.wait_for(lambda: "check" in controller.add_checks([dict(dev)], {}, checks)[0])
+        controller.add_checks([], {}, checks)
+        self.assertEqual(checks._results, {})
 
 
 class DeviceListingTests(unittest.TestCase):
