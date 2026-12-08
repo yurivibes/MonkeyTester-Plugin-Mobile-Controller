@@ -383,6 +383,38 @@ class ServiceTests(unittest.TestCase):
             self.assertEqual((status, error["code"]), (400, "invalid_request"), bad)
         self.assertNotIn("input swipe", self.adb_log.read_text())
 
+    def test_tap_count_taps_in_one_adb_shell(self):
+        self.action("tap", x=10, y=20, count=3)
+        self.assertIn("shell input tap 10 20; input tap 10 20; input tap 10 20",
+                      self.adb_log.read_text())
+
+    def test_tap_count_is_validated_before_the_device(self):
+        for bad in ({"count": 0}, {"count": 11}, {"count": "x"}, {"count": True},
+                    {"interval_ms": -1}, {"interval_ms": 1001}):
+            status, error = self.error_of("POST", f"/devices/{SERIAL}/actions",
+                                          {"action": "tap", "x": 1, "y": 2, **bad})
+            self.assertEqual((status, error["code"]), (400, "invalid_request"), bad)
+        self.assertNotIn("input tap", self.adb_log.read_text())
+
+    def test_ios_tap_count_is_one_pointer_sequence(self):
+        sent = []
+        with patch.object(controller, "get_session", return_value="S"), \
+                patch.object(controller, "px_to_pt", return_value=(50, 60)), \
+                patch.object(controller, "http_json",
+                             side_effect=lambda m, u, body=None, **k: sent.append((u, body)) or {}):
+            self.assertEqual(controller.do_action("00008030-ABCDEF", "tap",
+                                                  {"x": 100, "y": 120, "count": 3}),
+                             {"ok": True})
+        self.assertEqual(len(sent), 1, "all taps must go in one request")
+        url, body = sent[0]
+        self.assertTrue(url.endswith("/session/S/actions"))
+        steps = body["actions"][0]["actions"]
+        self.assertEqual([s["type"] for s in steps].count("pointerDown"), 3)
+        self.assertEqual(steps[0], {"type": "pointerMove", "duration": 0, "x": 50, "y": 60})
+        self.assertNotIn("origin", steps[0])
+        pauses = [s["duration"] for s in steps if s["type"] == "pause"]
+        self.assertEqual(pauses, [50, 100, 50, 100, 50])
+
     def test_mobile_system_actions_on_android(self):
         for name, code in (("home", 3), ("back", 4), ("recents", 187)):
             self.assertEqual(self.action(name), {"ok": True, "value": {"ok": True}})
