@@ -7,9 +7,9 @@ attack surface small.
 
 ## Threat model
 
-- **Where it runs:** a home lab LAN (192.168.125.0/24), one user. The controller runs on the
-  Mac (192.168.125.71, port 8090). The MonkeyTester viewer and runner on the Linux host
-  (192.168.125.70) reach it over the LAN.
+- **Where it runs:** a home lab LAN, one user. The controller runs on the Mac (for example
+  192.168.1.20, port 8090). The MonkeyTester viewer and runner on the Linux host (for example
+  192.168.1.10) reach it over the LAN. These addresses are examples; use your own.
 - **Who we defend against:** another device on the same network (a guest, an IoT gadget,
   compromised software) that can open a TCP connection to the Mac.
 - **Who we trust:** whoever holds `CONTROLLER_TOKEN`, the user logged in on the Mac, and the
@@ -21,10 +21,10 @@ attack surface small.
 |---|---|
 | Authentication | Every route except `GET /health` needs `X-Controller-Token: <token>`, compared in constant time (`hmac.compare_digest`). Missing or wrong token: `401 unauthorized`. The token is checked before any request body is read |
 | Bind rule | If `CONTROLLER_BIND` is not loopback (`127.0.0.1`, any `127.x`, `::1`, `localhost`) and `CONTROLLER_TOKEN` is empty, the service **refuses to start** (exit code 2, with a message on stderr saying how to fix it). On loopback the token is optional. The default bind is `0.0.0.0`, so **by default a token is required** |
-| `/health` | Unauthenticated, so readiness checks work. Returns only `ok`, `service`, `api_version`, whether Appium and adb are up, the number of active recordings, and `docs: "/docs"` when README.md is readable. No token, paths, URLs or device ids |
+| `/health` | Unauthenticated, so readiness checks work. Returns only `ok`, `service`, `api_version`, whether Appium is up, whether adb, `simctl` and the Android emulator are installed, the number of active recordings, and `docs: "/docs"` when README.md is readable. No token, paths, URLs or device ids |
 | `/docs` | README.md rendered to HTML by `docs_page.py`, which escapes raw HTML and keeps only http(s)/mailto/anchor links. Needs the token like every other route. Served with `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`, `X-Content-Type-Options: nosniff` and `Cache-Control: no-store` |
 | Appium | Appium has no authentication. The controller starts it with `--address <APPIUM_URL host>` (default `127.0.0.1`), so it never listens on the LAN. If `APPIUM_URL` points at a non-loopback host, the controller won't spawn Appium there at all. `APPIUM_URL` must be http(s) or the service refuses to start |
-| Subprocesses | `xcrun devicectl`, `adb`, `appium`, `ffmpeg` and `ditto` are run with argument lists, never through a local shell |
+| Subprocesses | `xcrun devicectl`, `xcrun simctl`, `adb`, the Android `emulator`, `aapt2`, `appium`, `ffmpeg` and `ditto` are run with argument lists, never through a local shell |
 | Input validation | Device ids must match `[0-9A-Za-z][0-9A-Za-z:._-]{3,127}`. Bundle ids and package names must match `[A-Za-z0-9][A-Za-z0-9._-]{0,254}`. Both start with a letter or digit, so neither can be read as an option. Numbers must be integers. `adb shell` joins its arguments into a device shell command, so typed text and launch components are quoted with `shlex.quote`, and a launch component the device reports is used only if it's a plain `pkg/activity` name |
 | Paths | Recording tokens must be 12 lowercase hex characters. The video file is resolved with `realpath` and served only if it stays under the video directory, so a symlink pointing out of it is refused. Uploaded archives are refused (400) if any member is absolute, contains `..`, a drive letter or NUL |
 | Size limits | JSON bodies: 1 MiB. App uploads: `CONTROLLER_MAX_UPLOAD_MB` (default 2048), streamed to disk, never held in memory. Larger requests get `413` before the body is read. An archive that unpacks to more than 4× the upload limit gets `413`. Chunked bodies, and uploads without `Content-Length`, get `411` |
@@ -54,19 +54,21 @@ attack surface small.
    while the placeholder is still there, so the template can't run with a known token. Run
    `chmod 600` on the plist, because the token is stored there in plain text.
 
-3. Enter **the same token** in the MonkeyTester viewer: **Settings → Mobile Controller token**.
-   The viewer stores it and sends it as `X-Controller-Token` (this Settings field is being
-   added in a MonkeyTester PR that is still open). The old `CONTROLLER_TOKEN` /
+3. Enter **the same token** in the MonkeyTester viewer: **Settings → Service tokens**
+   (Mobile-Controller). The viewer checks it against the controller before saving it, then
+   sends it as `X-Controller-Token`. The old `CONTROLLER_TOKEN` /
    `IOS_CONTROLLER_TOKEN` environment variables on the viewer side are imported once, then
    ignored.
 
 4. Check it:
 
    ```bash
-   curl http://192.168.125.71:8090/health                                      # 200, no token needed
-   curl -H "X-Controller-Token: <token>" http://192.168.125.71:8090/devices   # 200
-   curl http://192.168.125.71:8090/devices                                     # 401
+   curl http://192.168.1.20:8090/health                                      # 200, no token needed
+   curl -H "X-Controller-Token: <token>" http://192.168.1.20:8090/devices   # 200
+   curl http://192.168.1.20:8090/devices                                     # 401
    ```
+
+   `192.168.1.20` is an example address for the Mac; use your own.
 
 If you only use the controller from the Mac itself, `CONTROLLER_BIND=127.0.0.1` makes the
 token optional.

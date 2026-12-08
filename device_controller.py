@@ -21,7 +21,8 @@ XCTest recorder (`mobile: startXCTestScreenRecording`): no ffmpeg, no
 devicectl (devicectl screen-record is not supported on iPhone SE). It is an
 insecure driver feature, so the Appium the controller spawns is started
 with `--allow-insecure xcuitest:xctest_screen_record`; if APPIUM_URL points
-at an Appium you manage yourself, start it with that flag or /record fails.
+at an Appium you manage yourself, start it with that flag or iOS recordings
+(POST /devices/<id>/recordings) fail.
 
 Android notes: coordinate actions (tap/swipe/text/keys) go straight through
 `adb shell input` — fast, no first-session server build. The

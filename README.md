@@ -108,7 +108,32 @@ Android, an `.ipa` (or a zip holding a `.app`) for an iPhone or simulator. On su
 Launch the app afterwards with `POST /devices/<id>/actions`
 `{"action": "launch", "bundle_id": "<app_id>"}`. See [API.md](API.md).
 
-See the top of `device_controller.py` for every environment variable.
+Other settings (the docstring at the top of `device_controller.py` lists them all):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `APPIUM_ORG_ID` | unset | Xcode team id for signing WebDriverAgent on an iPhone |
+| `APPIUM_SIGNING_ID` | `Apple Development` | Signing identity for WebDriverAgent |
+| `APPIUM_WDA_BUNDLE_ID` | unset | WebDriverAgent bundle id, when Xcode renamed it |
+| `APPIUM_CAPS_JSON` | unset | Extra Appium capabilities (JSON) merged into `alwaysMatch` |
+| `APPIUM_ALLOW_INSECURE` | `xcuitest:xctest_screen_record` | Insecure driver features allowed on an Appium the controller starts. iOS recording needs the default; `""` omits the flag |
+| `DEVICECTL` | `xcrun devicectl` | devicectl command |
+| `SIMCTL` | `xcrun simctl` | simctl command |
+| `ANDROID_HOME` | `~/Library/Android/sdk` | Android SDK |
+| `ADB_BIN` | `$ANDROID_HOME/platform-tools/adb` | adb binary |
+| `EMULATOR_BIN` | `$ANDROID_HOME/emulator/emulator` | Android emulator binary |
+| `ANDROID_AVD_HOME` | `~/.android/avd` | Where AVDs live |
+| `EMULATOR_ARGS` | `-no-window -no-audio -no-boot-anim` | Extra emulator flags |
+| `JAVA_HOME` | from `/usr/libexec/java_home` | JDK for Appium's UiAutomator2 driver |
+| `ADB_CONNECT` | unset | Comma-separated wireless `IP:PORT` list to keep connected |
+| `VIRTUAL_BOOT_TIMEOUT_SECS` | `300` | Longest a simulator/emulator boot may take |
+| `VIRTUAL_IDLE_SHUTDOWN_SECS` | `900` | Idle time before a simulator/emulator this service booted is shut down (`0` = never) |
+| `VIRTUAL_MAX_BOOTED` | `3` | Most simulators and emulators running at once (`0` = no limit) |
+| `IOS_MJPEG_PORT_BASE` | `9100` | First local port for WebDriverAgent's MJPEG server, one port per iOS device |
+| `IOS_MJPEG_FPS` | `15` | iOS live view frame rate (1 to 60) |
+| `IOS_MJPEG_SCALE` | `100` | iOS live view scaling in percent (1 to 100) |
+| `IOS_MJPEG_QUALITY` | `50` | iOS live view JPEG quality (1 to 100) |
+| `IOS_STREAM_POLL_FPS` | `2` | Screenshots per second when the iOS live view falls back to polling |
 
 For how it works inside, see [ARCHITECTURE.md](ARCHITECTURE.md).
 

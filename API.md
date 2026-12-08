@@ -48,7 +48,7 @@ Branch on `code`. `message` is for people and can change.
 | `POST /devices/<id>/actions` | `{action, ...}`, see below. Returns `{ok, value}` |
 | `POST /devices/<id>/apps` | Raw `.ipa`, `.apk` or zip body installs it. Returns `{ok, platform, app_id, app_name}`. `app_id` is the installed app's id (iOS `CFBundleIdentifier` from the `.app`'s `Info.plist`, Android `aapt2 dump packagename`), checked against the bundle-id rule; `app_name` is iOS `CFBundleDisplayName` or `CFBundleName`, Android's `application-label`. Either is `null` when it can't be read (no aapt2, aapt2 error, bad plist, invalid id); that never fails the install. Pass `app_id` as `bundle_id` to the `launch` action |
 | `DELETE /devices/<id>/apps/<bundle_id>` | Uninstalls. Returns `{ok}` |
-| `POST /devices/<id>/recordings` | Body `{time_limit?, fps?, codec?}` starts recording and returns `{ok, token, replaced}`. `time_limit` applies to Android; `fps` and `codec` to iOS. One recording per device: starting one while an earlier recording on that device was never stopped (its run died) stops the earlier one first and lists its token in `replaced`; that video stays downloadable. Android records with `screenrecord` writing the MP4 on the phone (no length limit, idle stretches keep their real length), separately from the live stream, so the two can run at once |
+| `POST /devices/<id>/recordings` | Body `{time_limit?, fps?, codec?}` starts recording and returns `{ok, token, replaced}`. `time_limit` (seconds, 0 to 86400; unset or 0 means no limit, retried with 180 on Androids that refuse 0) applies to Android; `fps` (1 to 120, default 30) and `codec` (0 to 10, default 0) to iOS. Out-of-range values are 400 `invalid_request`. One recording per device: starting one while an earlier recording on that device was never stopped (its run died) stops the earlier one first and lists its token in `replaced`; that video stays downloadable. Android records with `screenrecord` writing the MP4 on the phone (no length limit, idle stretches keep their real length), separately from the live stream, so the two can run at once |
 | `POST /recordings/<token>/stop` | Finishes it. Returns `{ok}`. Stopping twice is fine |
 | `GET /recordings/<token>/video` | The MP4, once stopped. Kept for 24 hours |
 
@@ -170,17 +170,17 @@ auto-detection. A missing or malformed parameter returns 400 without touching th
 
 | Action | Params | Notes |
 |---|---|---|
-| `tap` | `x, y, count?, interval_ms?` | `count` 1 to 10 (default 1) taps the same point that many times in one request, for multi-tap gestures (a triple tap is `count: 3`). Android runs all the `input tap` commands in one `adb shell`; iOS sends one W3C pointer sequence with `interval_ms` (0 to 1000, default 100) between a release and the next touch. Out-of-range values are 400 `invalid_request` |
-| `swipe` | `x1, y1, x2, y2, duration_ms?` | |
+| `tap` | `x, y, count?, interval_ms?` | `count` 1 to 10 (default 1) taps the same point that many times in one request, for multi-tap gestures (a triple tap is `count: 3`). Android runs all the `input tap` commands in one `adb shell`; iOS sends one W3C pointer sequence with `interval_ms` (0 to 1000, default 100) between a release and the next touch; Android ignores `interval_ms`. Out-of-range values are 400 `invalid_request` |
+| `swipe` | `x1, y1, x2, y2, duration_ms?` | `duration_ms` defaults to 300. Android clamps it to 50 to 10000 and sends `input swipe`; iOS sends W3C pointer actions in points |
 | `long-press` | `x, y, duration_ms?` | Touch and hold, `duration_ms` 50 to 10000 (default 800); anything else is 400 `invalid_request`. Android sends `input swipe x y x y duration_ms`; iOS sends W3C pointer actions (move, down, pause, up) after converting pixels to points |
 | `text` | `text` | |
-| `delete` | `count?` | Backspace `count` times |
-| `dismiss-keyboard` | | |
+| `delete` | `count?` | Backspace `count` times (default 1). Android sends `KEYCODE_DEL` (67); iOS types `\b` |
+| `dismiss-keyboard` | | Android sends the back key (`input keyevent 4`); iOS `mobile: hideKeyboard` |
 | `keyevent` | `code` | Android key code, sent with `input keyevent`: e.g. 3 home, 4 back, 66 enter, 187 recent apps (`KEYCODE_APP_SWITCH`). iOS maps 3 (home button), 4 (hides the keyboard) and 66 (return) and answers any other code, 187 included, with `value: {skipped}` |
 | `launch` | `bundle_id` | |
 | `terminate` | `bundle_id` | |
 | `clear-data` | `bundle_id` | Android only; iOS returns `value: {skipped}` because data can't be cleared there |
-| `unlock` | | Wakes the device; returns `device_locked` on iOS if a passcode is required |
+| `unlock` | | Wakes the device. Android sends `input keyevent 82` (`KEYCODE_MENU`); iOS calls `mobile: unlock` and returns 409 `device_locked` if the device is still locked afterwards (passcode or Face ID required) |
 | `home` | | Leave the app: Android `input keyevent 3`, iOS `mobile: pressButton home`. MonkeyTester's `MOBILE: HOME` step |
 | `back` | | Android back button (`input keyevent 4`). **Android only**: iOS returns 400 `unsupported_platform`. `MOBILE: BACK` |
 | `recents` | | Android app switcher (`input keyevent 187`). **Android only**: iOS returns 400 `unsupported_platform` (WDA can't double-press Home fast enough to open the App Switcher). `MOBILE: RECENTS` |
