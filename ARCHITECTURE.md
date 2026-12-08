@@ -25,6 +25,8 @@ Clients are the viewer and test runner in MonkeyTester. The API is the only coup
 | `android_stream.py` | One shared `screenrecord | ffmpeg` capture per Android device, for streams and recordings |
 | `ios_stream.py` | Reads WebDriverAgent's MJPEG stream into bare JPEGs, and the screenshot-polling fallback |
 | `docs_page.py` | Renders README.md as the `GET /docs` HTML page. Shared verbatim by every MonkeyTester plugin; don't edit this copy |
+| `packaging/launchd/` | LaunchAgent template that starts the service at login (see README.md, "Setup") |
+| `tests/test_controller.py` | The HTTP service end to end with `fake_adb.py`: routes, errors, Android actions, recordings, streams, device events and device checks |
 | `tests/fake_adb.py` | Stand-in for adb that serves real PNG and H.264 |
 | `tests/fake_aapt2.py` | Stand-in for aapt2 `dump packagename` / `dump badging` |
 | `tests/test_app_info.py` | `app_id`/`app_name` on install: Info.plist read, aapt2 lookup and parsing |
@@ -76,7 +78,7 @@ ids must match a strict pattern, numbers must be integers, and text is quoted.
 Each request works out its device's platform in `detect_platform`:
 
 1. An explicit `platform` wins.
-2. A `:` means a wireless adb serial.
+2. A `:` means a wireless adb serial, and `emulator-<port>` means a running Android emulator.
 3. Anything adb currently lists is Android. This is cached for 3 seconds.
 4. Everything else is treated as iOS.
 
