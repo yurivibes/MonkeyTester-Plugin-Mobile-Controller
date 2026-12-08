@@ -170,7 +170,7 @@ auto-detection. A missing or malformed parameter returns 400 without touching th
 
 | Action | Params | Notes |
 |---|---|---|
-| `tap` | `x, y` | |
+| `tap` | `x, y, count?, interval_ms?` | `count` 1 to 10 (default 1) taps the same point that many times in one request, for multi-tap gestures (a triple tap is `count: 3`). Android runs all the `input tap` commands in one `adb shell`; iOS sends one W3C pointer sequence with `interval_ms` (0 to 1000, default 100) between a release and the next touch. Out-of-range values are 400 `invalid_request` |
 | `swipe` | `x1, y1, x2, y2, duration_ms?` | |
 | `long-press` | `x, y, duration_ms?` | Touch and hold, `duration_ms` 50 to 10000 (default 800); anything else is 400 `invalid_request`. Android sends `input swipe x y x y duration_ms`; iOS sends W3C pointer actions (move, down, pause, up) after converting pixels to points |
 | `text` | `text` | |

@@ -594,6 +594,26 @@ def w3c_tap(udid, x, y, timeout=30):
     return {"ok": True}
 
 
+def w3c_multi_tap(udid, x, y, count, interval_ms, timeout=30):
+    """`count` taps at (x, y) in points in ONE W3C actions request, so they
+    land within a gesture window (e.g. a triple tap) instead of one HTTP round
+    trip apart. No `origin` (WDA fails on `"origin": "pointer"`)."""
+    sid = get_session(udid)
+    steps = [{"type": "pointerMove", "duration": 0, "x": int(x), "y": int(y)}]
+    for i in range(count):
+        if i:
+            steps.append({"type": "pause", "duration": int(interval_ms)})
+        steps += [{"type": "pointerDown", "button": 0},
+                  {"type": "pause", "duration": TAP_HOLD_MS},
+                  {"type": "pointerUp", "button": 0}]
+    actions = {"actions": [{"type": "pointer", "id": "mt-multi-tap",
+                            "parameters": {"pointerType": "touch"},
+                            "actions": steps}]}
+    http_json("POST", f"{APPIUM_URL}/session/{sid}/actions", actions,
+              timeout=timeout)
+    return {"ok": True}
+
+
 def w3c_swipe(udid, x1, y1, x2, y2, ms=300, timeout=60):
     sid = get_session(udid)
     ms = int(max(50, min(60000, ms)))
@@ -1397,8 +1417,15 @@ def android_action(serial, action, params):
             str(SWIPE_BACK_MS), timeout=60)
         return {"ok": True}
     if action == "tap":
-        adb(serial, "shell", "input", "tap",
-            str(int(params["x"])), str(int(params["y"])))
+        x, y = int(params["x"]), int(params["y"])
+        count = tap_count(params)
+        if count == 1:
+            adb(serial, "shell", "input", "tap", str(x), str(y))
+        else:
+            # One shell for all taps: each `input` already takes a few hundred
+            # ms to start, so no extra pause is added between them.
+            adb(serial, "shell", "; ".join([f"input tap {x} {y}"] * count),
+                timeout=60)
         return {"ok": True}
     if action == "swipe":
         ms = max(50, min(10000, int(params.get("duration_ms", 300))))
@@ -1547,6 +1574,12 @@ SWIPE_BACK_END_FRACTION = 0.7
 SWIPE_BACK_MS = 300
 LONG_PRESS_DEFAULT_MS = 800
 LONG_PRESS_MS_RANGE = (50, 10000)  # the same range swipe is clamped to on Android
+# tap `count` (multi-tap gestures such as a triple tap) and iOS `interval_ms`,
+# the pause between one tap's release and the next touch.
+TAP_COUNT_RANGE = (1, 10)
+TAP_INTERVAL_DEFAULT_MS = 100
+TAP_INTERVAL_MS_RANGE = (0, 1000)
+TAP_HOLD_MS = 50
 _INTEGER_PARAMS = ("x", "y", "x1", "y1", "x2", "y2", "code", "count", "duration_ms")
 
 
@@ -1570,6 +1603,19 @@ def validate_action(action, params):
     if action == "long-press":
         low, high = LONG_PRESS_MS_RANGE
         optional_int(params, "duration_ms", LONG_PRESS_DEFAULT_MS, low, high)
+    if action == "tap":
+        tap_count(params)
+        tap_interval_ms(params)
+
+
+def tap_count(params):
+    low, high = TAP_COUNT_RANGE
+    return optional_int(params, "count", 1, low, high)
+
+
+def tap_interval_ms(params):
+    low, high = TAP_INTERVAL_MS_RANGE
+    return optional_int(params, "interval_ms", TAP_INTERVAL_DEFAULT_MS, low, high)
 
 
 def long_press_ms(params):
@@ -1591,7 +1637,10 @@ def do_action(udid, action, params):
     # works in points, so convert before sending (see px_to_pt).
     if action == "tap":
         x, y = px_to_pt(udid, params["x"], params["y"])
-        return w3c_tap(udid, x, y)
+        count = tap_count(params)
+        if count == 1:
+            return w3c_tap(udid, x, y)
+        return w3c_multi_tap(udid, x, y, count, tap_interval_ms(params))
     if action == "swipe":
         x1, y1 = px_to_pt(udid, params["x1"], params["y1"])
         x2, y2 = px_to_pt(udid, params["x2"], params["y2"])
