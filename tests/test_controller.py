@@ -160,6 +160,27 @@ class CaptureLatencyTests(unittest.TestCase):
             self.assertEqual(total + more, 3, cut)
 
 
+class StreamFirstFrameTests(unittest.TestCase):
+    def test_unreachable_device_fails_instead_of_waiting_forever(self):
+        """adb that never yields a picture: the stream must raise (so the
+        client gets a JSON error) and stop the capture, not hang."""
+        manager = android_stream.StreamManager("/bin/false", log=lambda *_: None)
+        outcome = {}
+
+        def consume():
+            try:
+                next(manager.frames(SERIAL, first_frame_secs=0.5))
+                outcome["result"] = "frame"
+            except Exception as e:  # noqa: BLE001 - recorded for the assertion
+                outcome["result"] = e
+        worker = threading.Thread(target=consume, daemon=True)
+        worker.start()
+        worker.join(10)
+        self.assertFalse(worker.is_alive(), "stream waited forever for a first frame")
+        self.assertIsInstance(outcome.get("result"), RuntimeError)
+        self.assertEqual(manager._captures, {}, "capture left running")
+
+
 class AndroidRecordingTests(unittest.TestCase):
     """Recordings are made by screenrecord on the (fake) phone."""
 
@@ -395,6 +416,73 @@ class ServiceTests(unittest.TestCase):
                                           {"action": "tap", "x": 1, "y": 2, **bad})
             self.assertEqual((status, error["code"]), (400, "invalid_request"), bad)
         self.assertNotIn("input tap", self.adb_log.read_text())
+
+    def test_non_finite_numbers_are_400(self):
+        # json accepts Infinity; int(inf) raises OverflowError, which used to be a 502.
+        for bad in ({"action": "tap", "x": float("inf"), "y": 2},
+                    {"action": "long-press", "x": 1, "y": 2, "duration_ms": float("-inf")},
+                    {"action": "tap", "x": 1, "y": 2, "count": float("inf")}):
+            status, error = self.error_of("POST", f"/devices/{SERIAL}/actions", bad)
+            self.assertEqual((status, error["code"]), (400, "invalid_request"), bad)
+        self.assertNotIn("input", self.adb_log.read_text())
+
+    def test_text_must_be_a_string(self):
+        for bad in (123, None, ["a"], {"a": 1}):
+            status, error = self.error_of("POST", f"/devices/{SERIAL}/actions",
+                                          {"action": "text", "text": bad})
+            self.assertEqual((status, error["code"]), (400, "invalid_request"), bad)
+        self.assertNotIn("input text", self.adb_log.read_text())
+
+    def test_delete_count_is_bounded(self):
+        status, error = self.error_of("POST", f"/devices/{SERIAL}/actions",
+                                      {"action": "delete", "count": controller.DELETE_COUNT_MAX + 1})
+        self.assertEqual((status, error["code"]), (400, "invalid_request"))
+        self.assertNotIn("keyevent 67", self.adb_log.read_text())
+        self.action("delete", count=2)
+        self.assertEqual(self.adb_log.read_text().count("input keyevent 67"), 2)
+        self.adb_log.write_text("")
+        self.action("delete", count=0)  # unchanged: 0 or less still deletes once
+        self.assertEqual(self.adb_log.read_text().count("input keyevent 67"), 1)
+
+    def test_ios_delete_count_is_bounded(self):
+        with patch.object(controller, "mobile") as mobile:
+            with self.assertRaises(controller.ApiError) as caught:
+                controller.do_action("00008030-ABCDEF", "delete", {"count": 10 ** 9})
+        self.assertEqual(caught.exception.status, 400)
+        mobile.assert_not_called()
+
+    def test_ios_swipe_accepts_a_numeric_string_duration(self):
+        # validate_action lets "400" through as an integer; iOS used to crash on it.
+        sent = []
+        with patch.object(controller, "get_session", return_value="S"), \
+                patch.object(controller, "px_to_pt", side_effect=lambda u, x, y: (int(x), int(y))), \
+                patch.object(controller, "http_json",
+                             side_effect=lambda m, u, body=None, **k: sent.append(body) or {}):
+            self.assertEqual(controller.do_action(
+                "00008030-ABCDEF", "swipe",
+                {"x1": 1, "y1": 2, "x2": 3, "y2": 4, "duration_ms": "400", "platform": "ios"}),
+                {"ok": True})
+        self.assertEqual(sent[0]["actions"][0]["duration"], 400)
+
+    def test_failed_screenshot_is_removed_from_the_phone(self):
+        with patch.object(controller, "adb_bytes", return_value=b"not a png"):
+            status, error = self.error_of("GET", f"/devices/{SERIAL}/frame")
+        self.assertEqual((status, error["code"]), (502, "device_error"))
+        self.assertIn("shell rm -f /sdcard/mt_ctrl_shot_", self.adb_log.read_text(),
+                      "screenshot left on the phone")
+
+    def test_recording_stopped_while_starting_releases_its_hold(self):
+        """A stop (or a takeover) that lands between the start and the reply
+        must not leave the device held awake forever."""
+        real_start = controller.android_record_start
+
+        def start_then_stop(*args, **kwargs):
+            token = real_start(*args, **kwargs)
+            controller.record_stop(token)  # a concurrent stop in that window
+            return token
+        with patch.object(controller, "android_record_start", side_effect=start_then_stop):
+            self.post(f"/devices/{SERIAL}/recordings", {})
+        self.assertEqual(controller._virtual._busy.get(SERIAL), None)
 
     def test_ios_tap_count_is_one_pointer_sequence(self):
         sent = []

@@ -95,7 +95,7 @@ empty stream. Frames are in device pixels (full size) unless `IOS_MJPEG_SCALE` s
 
 | Platform | Source |
 |---|---|
-| Android | `adb exec-out screenrecord` decoded by ffmpeg, shared by every viewer of the device |
+| Android | `adb exec-out screenrecord` decoded by ffmpeg, shared by every viewer of the device. No picture within 20 seconds is a 502 `device_error` |
 | iOS | WebDriverAgent's MJPEG server, re-framed with the `frame` boundary. Each device's Appium session is created with its own `appium:mjpegServerPort` (from `IOS_MJPEG_PORT_BASE`, default 9100, upwards); on an iPhone Appium forwards it to the same port on the Mac. About 15 frames a second (`IOS_MJPEG_FPS`), set through the session's `mjpegServerFramerate`, `mjpegScalingFactor` and `mjpegServerScreenshotQuality` settings |
 | iOS fallback | When the session has no MJPEG port, or WebDriverAgent sends no frame on it within 5 seconds, the controller takes screenshots through the session and encodes them with ffmpeg instead: about 2 frames a second (`IOS_STREAM_POLL_FPS`) |
 
@@ -173,8 +173,8 @@ auto-detection. A missing or malformed parameter returns 400 without touching th
 | `tap` | `x, y, count?, interval_ms?` | `count` 1 to 10 (default 1) taps the same point that many times in one request, for multi-tap gestures (a triple tap is `count: 3`). Android runs all the `input tap` commands in one `adb shell`; iOS sends one W3C pointer sequence with `interval_ms` (0 to 1000, default 100) between a release and the next touch; Android ignores `interval_ms`. Out-of-range values are 400 `invalid_request` |
 | `swipe` | `x1, y1, x2, y2, duration_ms?` | `duration_ms` defaults to 300. Android clamps it to 50 to 10000 and sends `input swipe`; iOS sends W3C pointer actions in points |
 | `long-press` | `x, y, duration_ms?` | Touch and hold, `duration_ms` 50 to 10000 (default 800); anything else is 400 `invalid_request`. Android sends `input swipe x y x y duration_ms`; iOS sends W3C pointer actions (move, down, pause, up) after converting pixels to points |
-| `text` | `text` | |
-| `delete` | `count?` | Backspace `count` times (default 1). Android sends `KEYCODE_DEL` (67); iOS types `\b` |
+| `text` | `text` | `text` must be a string; anything else is 400 `invalid_request` |
+| `delete` | `count?` | Backspace `count` times (default 1, at most 1000; more is 400 `invalid_request`, 0 or less deletes once). Android sends `KEYCODE_DEL` (67); iOS types `\b` |
 | `dismiss-keyboard` | | Android sends the back key (`input keyevent 4`); iOS `mobile: hideKeyboard` |
 | `keyevent` | `code` | Android key code, sent with `input keyevent`: e.g. 3 home, 4 back, 66 enter, 187 recent apps (`KEYCODE_APP_SWITCH`). iOS maps 3 (home button), 4 (hides the keyboard) and 66 (return) and answers any other code, 187 included, with `value: {skipped}` |
 | `launch` | `bundle_id` | |

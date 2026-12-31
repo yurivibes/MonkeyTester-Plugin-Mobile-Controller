@@ -93,7 +93,6 @@ simulator and Android AVD is listed and booted on first use.
 import base64
 import hmac
 import io
-import ipaddress
 import json
 import os
 import re
@@ -110,16 +109,41 @@ import traceback
 import urllib.request
 import urllib.error
 import uuid
-import xml.etree.ElementTree as ET
 import zipfile
 from urllib.parse import urlsplit
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import android_stream
+import app_install
+import device_checks
 import ios_stream
 import virtual_devices
 from docs_page import docs_html
+from logutil import log
+# Validation, app installs, device checks and parsing live in validation.py,
+# app_install.py, device_checks.py and device_parsers.py; re-exported so
+# `device_controller.X` keeps working.
+from app_install import (  # noqa: F401
+    AAPT2_TIMEOUT_SECS, APP_NAME_MAX, _INSTALL_HINTS, _aapt2_dump, _version_key, app_platforms,
+    check_archive_members, checked_app_id, checked_app_name, describe_install_failure,
+    find_app_bundle, ios_app_info, parse_aapt2_label, parse_aapt2_packagename)
+from device_checks import (  # noqa: F401
+    ANDROID_LOCK_SHELL, DEVICE_CHECK_REASON_MAX, DEVICE_CHECK_TIMEOUT_SECS, DEVICE_CHECK_TTL_SECS,
+    _ANDROID_LOCKED, _check_reason, check_error, check_ok)
+from device_parsers import (  # noqa: F401
+    parse_adb_mdns_connect_services, parse_adb_mdns_connect_targets, parse_device_xml,
+    parse_devicectl_devices, parse_devicectl_names, parse_launch_component,
+    parse_uiautomator_elements, parse_wm_density, parse_xcuitest_elements, png_size,
+    swipe_back_points)
+from validation import (  # noqa: F401
+    ACTION_PARAMS, ANDROID_KEYCODES, ANDROID_ONLY_ACTIONS, BUNDLE_ID, DELETE_COUNT_MAX, DEVICE_ID,
+    DEVICE_ID_RE, LAUNCH_COMPONENT, LONG_PRESS_DEFAULT_MS, LONG_PRESS_MS_RANGE, LOOPBACK_NAMES,
+    RECORDING_TOKEN, SWIPE_BACK_END_FRACTION, SWIPE_BACK_MS, SWIPE_BACK_START_PX, TAP_COUNT_RANGE,
+    TAP_HOLD_MS, TAP_INTERVAL_DEFAULT_MS, TAP_INTERVAL_MS_RANGE, UDID_SHAPE, _INTEGER_PARAMS,
+    ApiError, check_appium_url, check_bind_token, delete_count, is_loopback, long_press_ms,
+    optional_int, safe_path_under, tap_count, tap_interval_ms, validate_action, validate_bundle_id,
+    validate_device_id, validate_recording_token)
 
 # Bumped when the HTTP contract in API.md changes incompatibly.
 API_VERSION = 2
@@ -153,34 +177,8 @@ MAX_APP_BYTES = _upload_cap_bytes(os.environ.get("CONTROLLER_MAX_UPLOAD_MB", "20
 MAX_UNPACKED_FACTOR = 4
 VIDEO_RETENTION_SECS = 24 * 60 * 60
 DEVICE_SNAPSHOT_TTL_SECS = 1.0
-DEVICE_CHECK_TTL_SECS = 10.0  # how long a lock/error check result is reused
-DEVICE_CHECK_TIMEOUT_SECS = 8  # longest one devicectl/adb check may run
-DEVICE_CHECK_REASON_MAX = 200
 ANDROID_SERIALS_TTL_SECS = 3.0
 
-# Device ids go into argv (`adb -s <id>`, `devicectl --device <id>`). They
-# start with a letter or digit, so they can never be read as an option. `_` is
-# kept because adb's mDNS serials contain it (`adb-X._adb-tls-connect._tcp`).
-DEVICE_ID = r"([0-9A-Za-z][0-9A-Za-z:._-]{3,127})"
-DEVICE_ID_RE = re.compile(DEVICE_ID)
-# iOS bundle ids (letters, digits, `.`, `-`) and Android package names
-# (letters, digits, `.`, `_`). adb joins its arguments into a device shell
-# command line, so nothing else may get through.
-BUNDLE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,254}")
-RECORDING_TOKEN = re.compile(r"[0-9a-f]{12}")
-# `pkg/activity` as printed by `cmd package resolve-activity --brief`.
-LAUNCH_COMPONENT = re.compile(r"[A-Za-z0-9._]+/[A-Za-z0-9._$]+")
-UDID_SHAPE = re.compile(r"[0-9A-Fa-f]{8,}(-[0-9A-Fa-f]+)*")
-LOOPBACK_NAMES = ("localhost",)
-
-
-class ApiError(Exception):
-    """A failure with a stable machine-readable code. See "Errors" in API.md."""
-
-    def __init__(self, status, code, message):
-        super().__init__(message)
-        self.status = status
-        self.code = code
 
 PORT = int(os.environ.get("CONTROLLER_PORT", "8090"))
 # Every interface by default: the viewer reaches this service over the LAN.
@@ -199,7 +197,6 @@ ANDROID_HOME = os.environ.get("ANDROID_HOME", "").strip() or \
 ADB_BIN = os.environ.get("ADB_BIN", "").strip() or \
     os.path.join(ANDROID_HOME, "platform-tools", "adb")
 AAPT2_BIN = os.environ.get("AAPT2_BIN", "").strip()
-AAPT2_TIMEOUT_SECS = 60
 JAVA_HOME = os.environ.get("JAVA_HOME", "").strip()
 if not JAVA_HOME and os.path.exists("/usr/libexec/java_home"):
     try:
@@ -219,7 +216,6 @@ DEVICE_EVENTS_POLL_SECS = 2.0
 DEVICE_EVENTS_KEEPALIVE_SECS = 15.0
 ADB_CONNECT = [p.strip() for p in
                os.environ.get("ADB_CONNECT", "").split(",") if p.strip()]
-
 
 
 def _env_int(name, default, low, high):
@@ -251,111 +247,6 @@ APPIUM_LOG = str(Path(tempfile.gettempdir()) / "mt_controller_appium.log")
 
 _appium_proc = None
 _appium_lock = threading.Lock()
-
-
-def log(msg):
-    print(f"  [{time.strftime('%H:%M:%S')}] {msg}", flush=True)
-
-
-# ── Startup checks ──
-
-def is_loopback(host):
-    """True for 127.0.0.0/8, ::1 and `localhost`; False for anything else,
-    including 0.0.0.0, :: and names that only might resolve to loopback."""
-    host = (host or "").strip().strip("[]").lower()
-    if host in LOOPBACK_NAMES:
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
-
-
-def check_bind_token(bind, token):
-    """None when this bind/token pair may start, else the reason it may not.
-
-    Listening beyond loopback without a token would hand every phone (install,
-    tap, screenshots) to anyone on the network, so that is refused.
-    """
-    if token.upper().startswith("REPLACE"):
-        return ("refusing to start: CONTROLLER_TOKEN is still the plist placeholder. "
-                "Generate a real one: python3 -c 'import secrets; "
-                "print(secrets.token_urlsafe(32))'")
-    if token or is_loopback(bind):
-        return None
-    return (
-        f"refusing to start: CONTROLLER_BIND={bind or '(empty)'} listens beyond this "
-        "Mac, and CONTROLLER_TOKEN is not set.\n"
-        "  Generate a token:  python3 -c 'import secrets; print(secrets.token_urlsafe(32))'\n"
-        "  Then set CONTROLLER_TOKEN=<token> in the environment (for launchd: the "
-        "EnvironmentVariables dict of the plist) and enter the same token in the "
-        "MonkeyTester viewer's Settings.\n"
-        "  Or bind to loopback only: CONTROLLER_BIND=127.0.0.1 (token optional there).\n"
-        "  See SECURITY.md.")
-
-
-def check_appium_url(url):
-    """None when APPIUM_URL is usable, else why not. Only http(s) is opened,
-    so urlopen can never be pointed at file:// or a custom scheme."""
-    parts = urlsplit(url)
-    if parts.scheme not in ("http", "https") or not parts.hostname:
-        return f"refusing to start: APPIUM_URL must be an http(s) URL, got {url!r}"
-    return None
-
-
-def safe_path_under(root, path):
-    """`path` resolved, if it stays under `root` (also resolved); else None.
-
-    Symlinks are followed before comparing, so a link out of root is refused.
-    """
-    if not path or "\x00" in str(path):
-        return None
-    root_real = os.path.realpath(root)
-    real = os.path.realpath(path)
-    try:
-        if os.path.commonpath([root_real, real]) != root_real:
-            return None
-    except ValueError:  # different drives / mix of absolute and relative
-        return None
-    return real
-
-
-def validate_device_id(dev):
-    if not isinstance(dev, str) or not DEVICE_ID_RE.fullmatch(dev):
-        raise ApiError(400, "invalid_request", "invalid device id")
-    return dev
-
-
-def validate_recording_token(token):
-    if not isinstance(token, str) or not RECORDING_TOKEN.fullmatch(token):
-        raise ApiError(400, "invalid_request", "invalid recording token")
-    return token
-
-
-def optional_int(body, name, default=None, low=None, high=None):
-    """An integer body field, or 400. Missing/null gives the default."""
-    value = body.get(name)
-    if value is None:
-        return default
-    if isinstance(value, bool):
-        raise ApiError(400, "invalid_request", f"{name} must be an integer")
-    try:
-        value = int(value)
-    except (TypeError, ValueError):
-        raise ApiError(400, "invalid_request", f"{name} must be an integer") from None
-    if (low is not None and value < low) or (high is not None and value > high):
-        raise ApiError(400, "invalid_request", f"{name} must be between {low} and {high}")
-    return value
-
-
-def parse_device_xml(xml_text):
-    """Parse XML from Appium or uiautomator. A DOCTYPE/ENTITY is refused, so
-    entity-expansion tricks from a hostile app under test can't apply; neither
-    tool ever emits one."""
-    head = xml_text if isinstance(xml_text, str) else bytes(xml_text).decode("utf-8", "replace")
-    if "<!DOCTYPE" in head or "<!ENTITY" in head:
-        raise RuntimeError("device XML contains a DOCTYPE/ENTITY; refused")
-    return ET.fromstring(xml_text)  # nosec B314 - DOCTYPE/ENTITY rejected above
 
 
 # ── Appium ──
@@ -717,51 +608,6 @@ def devicectl(*args, timeout=120, quiet=False):
     return result.returncode, result.stdout.strip(), result.stderr.strip()
 
 
-def parse_devicectl_devices(output):
-    """UDIDs of usable iPhones in `devicectl list devices` output.
-
-    A row reads `Name  Host  00008030-... (UDID)  available (paired)  Model  physical`.
-    The state can be `available` or `connected`; only `unavailable` means unusable.
-    Booted simulators are listed too, ending in `simulated`; they are skipped
-    here and listed as simulators (virtual_devices.py).
-    """
-    udids = []
-    for line in (output or "").splitlines():
-        parts = line.split()
-        if "(UDID)" not in parts or parts[-1] == "simulated":
-            continue
-        idx = parts.index("(UDID)")
-        state = parts[idx + 1].lower() if idx + 1 < len(parts) else ""
-        if idx > 0 and state in ("available", "connected") and parts[idx - 1] not in udids:
-            udids.append(parts[idx - 1])
-    return udids
-
-
-def parse_devicectl_names(output):
-    """udid -> {"name", "model"} from the `devicectl list devices` table.
-
-    The columns are aligned under the header, so the header's column starts
-    cut each row: the name (it may contain spaces) ends where `Hostname`
-    starts, the model sits between `Model` and `Reality`.
-    """
-    lines = (output or "").splitlines()
-    header = next((ln for ln in lines if "Identifier" in ln and "Model" in ln), None)
-    if header is None:
-        return {}
-    host_at, model_at = header.find("Hostname"), header.find("Model")
-    reality_at = header.find("Reality")
-    info = {}
-    for line in lines:
-        parts = line.split()
-        if "(UDID)" not in parts:
-            continue
-        udid = parts[parts.index("(UDID)") - 1]
-        name = line[:host_at].strip() if host_at > 0 else ""
-        model = (line[model_at:reality_at] if reality_at > model_at else line[model_at:]).strip()
-        info[udid] = {"name": name or None, "model": model or None}
-    return info
-
-
 _ios_names = {}  # udid -> {"name", "model"} from the last devicectl listing
 
 
@@ -771,13 +617,6 @@ def list_devices():
         return [], f"devicectl list failed: {err[:200]}"
     _ios_names.update(parse_devicectl_names(out))
     return parse_devicectl_devices(out), None
-
-
-def png_size(data):
-    """(width, height) from a PNG's IHDR chunk."""
-    if data[:8] != b"\x89PNG\r\n\x1a\n" or len(data) < 24:
-        raise RuntimeError("device returned a screenshot that is not a PNG")
-    return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
 
 
 def screen_size(udid):
@@ -816,30 +655,6 @@ def px_to_pt(udid, x, y):
     return int(round(int(x) / scale)), int(round(int(y) / scale))
 
 
-def parse_xcuitest_elements(xml_text, scale):
-    """Visible, named elements in an XCUITest page source, in device pixels.
-
-    `name` is the accessibility identifier when one is set (a Compose testTag
-    on iOS). The source gives points; multiplying by scale gives pixels.
-    """
-    root = parse_device_xml(xml_text)
-    elements = []
-    for node in root.iter():
-        name = (node.get("name") or "").strip()
-        if not name or node.get("visible") != "true":
-            continue
-        try:
-            x, y, w, h = (float(node.get(k) or "") for k in ("x", "y", "width", "height"))
-        except ValueError:
-            continue
-        el = {"id": name, "x": int(round(x * scale)), "y": int(round(y * scale)),
-              "w": int(round(w * scale)), "h": int(round(h * scale))}
-        if node.get("label"):
-            el["label"] = node.get("label")
-        elements.append(el)
-    return elements
-
-
 def page_source(udid):
     sid = get_session(udid)
     body = http_json("GET", f"{APPIUM_URL}/session/{sid}/source", timeout=120)
@@ -876,8 +691,13 @@ _recordings = {}  # token -> {"path", "udid", "done", "finished", ...}
 _recordings_lock = threading.Lock()
 
 
-def _reserve_recording(udid):
+def _reserve_recording(udid, hold=None):
     """Claim the device for a new recording, atomically. Returns (token, entry).
+
+    `hold` is the id to keep awake (no idle shutdown) while it records. It is
+    held here, before the entry can be seen, so a stop that comes in at any
+    point afterwards (another start taking over, a concurrent stop) releases
+    exactly that hold.
 
     One recording per device. A start on a device that still has an unfinished
     recording takes it over: the old one is stopped first (its video stays
@@ -890,7 +710,10 @@ def _reserve_recording(udid):
                  if r["udid"] == udid and not r["done"]]
         token = uuid.uuid4().hex[:12]
         entry = {"path": str(VIDEO_DIR / f"{token}.mp4"), "udid": udid,
-                 "done": False, "finished": None, "replaced": [t for t, _ in stale]}
+                 "done": False, "finished": None, "replaced": [t for t, _ in stale],
+                 "hold": hold}
+        if hold:
+            _virtual.hold(hold)
         _recordings[token] = entry
     for old, _ in stale:
         log(f"recording {old} on {udid} was never stopped; stopping it for {token}")
@@ -901,14 +724,23 @@ def _reserve_recording(udid):
     return token, entry
 
 
-def record_start(udid, fps=30, codec=0):
+def _abandon_recording(token):
+    """Forget a recording whose start failed, releasing its hold unless a
+    concurrent stop already did."""
+    with _recordings_lock:
+        entry = _recordings.pop(token, None)
+    if entry and not entry["done"] and entry.get("hold"):
+        _virtual.release(entry["hold"])
+
+
+def record_start(udid, fps=30, codec=0, hold=None):
     """Start the driver's XCTest screen recorder (no ffmpeg/devicectl).
 
     Requires the Appium backing the session to allow the
     `xcuitest:xctest_screen_record` insecure feature — the Appium spawned
     by this controller is started with it (see APPIUM_ALLOW_INSECURE).
     """
-    token, entry = _reserve_recording(udid)
+    token, entry = _reserve_recording(udid, hold)
     try:
         v = mobile(udid, "mobile: startXCTestScreenRecording",
                    {"fps": int(fps), "codec": int(codec)}, timeout=120)
@@ -918,21 +750,19 @@ def record_start(udid, fps=30, codec=0):
                 "session started with --allow-insecure "
                 f"xcuitest:xctest_screen_record? {str(v)[:200]}")
     except Exception:
-        with _recordings_lock:
-            _recordings.pop(token, None)
+        _abandon_recording(token)
         raise
     entry["uuid"] = v["uuid"]
     return token
 
 
-def android_record_start(serial, time_limit=None):
-    token, entry = _reserve_recording(serial)
+def android_record_start(serial, time_limit=None, hold=None):
+    token, entry = _reserve_recording(serial, hold)
     try:
         entry["recorder"] = android_stream.AndroidRecording(
             ADB_BIN, serial, entry["path"], time_limit, log=log)
     except Exception:
-        with _recordings_lock:
-            _recordings.pop(token, None)
+        _abandon_recording(token)
         raise
     return token
 
@@ -1049,26 +879,6 @@ def adb_connected(serials=None):
     return [s for s in online if _mdns_aliases.get(s) not in online]
 
 
-def parse_adb_mdns_connect_services(output):
-    """Connectable wireless services in `adb mdns services` output, as
-    [{"serial": <mDNS adb serial>, "target": "IP:PORT"}], without duplicates."""
-    services = []
-    seen = set()
-    for line in (output or "").splitlines():
-        parts = line.split()
-        if len(parts) < 3 or not parts[1].startswith("_adb-tls-connect._tcp"):
-            continue
-        name, service, target = parts[0], parts[1].rstrip("."), parts[2]
-        if target not in seen:
-            seen.add(target)
-            services.append({"serial": f"{name}.{service}", "target": target})
-    return services
-
-
-def parse_adb_mdns_connect_targets(output):
-    return [s["target"] for s in parse_adb_mdns_connect_services(output)]
-
-
 _mdns_aliases = {}  # mDNS adb serial -> IP:PORT
 
 
@@ -1112,138 +922,33 @@ def device_list(udids, android, virtual=(), hidden=()):
 
 
 # ── Device checks (locked / error) ──
-
-def _check_reason(text):
-    """One line of at most DEVICE_CHECK_REASON_MAX characters."""
-    text = " ".join(str(text or "").split())
-    return text[:DEVICE_CHECK_REASON_MAX]
-
-
-def check_ok():
-    return {"status": "ok", "reason": ""}
-
-
-def check_error(reason):
-    return {"status": "error", "reason": _check_reason(reason) or "check failed"}
-
+# The logic lives in device_checks.py; these bind its probes to this
+# process's devicectl and ADB_BIN (looked up per call, so tests can patch them).
 
 def ios_lock_check(udid, timeout=None):
     """`check` of an iPhone from `devicectl device info lockState`."""
-    timeout = DEVICE_CHECK_TIMEOUT_SECS if timeout is None else timeout
-    with tempfile.TemporaryDirectory(prefix="mt-lockstate-") as tmp:
-        path = os.path.join(tmp, "lockstate.json")
-        rc, out, err = devicectl("device", "info", "lockState", "--device", udid,
-                                 "--json-output", path, timeout=timeout, quiet=True)
-        if rc != 0:
-            return check_error(err or out or f"devicectl exited with {rc}")
-        try:
-            with open(path) as f:
-                passcode = json.load(f)["result"]["passcodeRequired"]
-        except (OSError, ValueError, KeyError, TypeError) as e:
-            return check_error(f"devicectl lockState output unreadable: {e}")
-    if passcode is True:
-        return {"status": "locked", "reason": "passcode lock"}
-    return check_ok()
-
-
-ANDROID_LOCK_SHELL = "dumpsys window | grep -E 'mIsShowing=|mDreamingLockscreen='"
-_ANDROID_LOCKED = re.compile(r"\b(mIsShowing|mDreamingLockscreen)=true\b")
+    return device_checks.ios_lock_check(udid, devicectl, timeout)
 
 
 def android_lock_check(serial, timeout=None):
-    """`check` of an Android phone or emulator from the keyguard lines of
-    `dumpsys window`."""
-    timeout = DEVICE_CHECK_TIMEOUT_SECS if timeout is None else timeout
-    try:
-        result = subprocess.run([ADB_BIN, "-s", serial, "shell", ANDROID_LOCK_SHELL],
-                                capture_output=True, text=True, timeout=timeout)
-    except FileNotFoundError:
-        return check_error(f"adb: not found at {ADB_BIN}")
-    except subprocess.TimeoutExpired:
-        return check_error(f"adb: timed out after {timeout}s")
-    except Exception as e:
-        return check_error(f"adb: {e}")
-    err = (result.stderr or "").strip()
-    if result.returncode != 0 and err:
-        # e.g. "adb: device offline", "error: device 'X' not found"
-        err = re.sub(r"^(adb: )?(error: )?", "", err)
-        return check_error(f"adb: {err}")
-    if _ANDROID_LOCKED.search(result.stdout or ""):
-        return {"status": "locked", "reason": "lock screen showing"}
-    return check_ok()  # grep found no keyguard line (exit 1, no stderr): nothing locks it
+    """`check` of an Android phone or emulator from `dumpsys window`."""
+    return device_checks.android_lock_check(serial, ADB_BIN, timeout)
 
 
-class DeviceChecks:
-    """Cached per-device checks that never block the caller.
-
-    `get` answers the last result (None before the first one) and, when that
-    is older than `ttl` or missing, starts one background probe for the
-    device (never two at once for the same device).
-    """
+class DeviceChecks(device_checks.DeviceChecks):
+    """device_checks.DeviceChecks probing with ios_lock_check/android_lock_check
+    unless `probes` says otherwise."""
 
     def __init__(self, ttl=None, probes=None):
-        self.ttl = ttl
-        self.probes = probes or {"ios": ios_lock_check, "android": android_lock_check}
-        self._lock = threading.Lock()
-        self._results = {}  # (dev_id, kind, target) -> (monotonic time, check)
-        self._running = set()
-
-    def get(self, dev_id, kind, target):
-        key = (dev_id, kind, target)
-        ttl = DEVICE_CHECK_TTL_SECS if self.ttl is None else self.ttl
-        with self._lock:
-            at, check = self._results.get(key, (None, None))
-            stale = at is None or time.monotonic() - at >= ttl
-            if stale and key not in self._running:
-                self._running.add(key)
-                threading.Thread(target=self._probe, args=(key,), daemon=True,
-                                 name=f"check-{dev_id}").start()
-        return dict(check) if check else None
-
-    def _probe(self, key):
-        _dev_id, kind, target = key
-        try:
-            check = self.probes[kind](target)
-        except Exception as e:
-            check = check_error(str(e))
-        with self._lock:
-            self._results[key] = (time.monotonic(), check)
-            self._running.discard(key)
-
-    def forget_others(self, keep):
-        """Drop results of devices no longer listed."""
-        with self._lock:
-            for key in [k for k in self._results if k[0] not in keep]:
-                del self._results[key]
+        super().__init__(ttl, probes or {"ios": ios_lock_check, "android": android_lock_check})
 
 
 _checks = DeviceChecks()
 
 
 def add_checks(devices, running=None, checks=None):
-    """Adds `check` to every available/booted entry that has a result.
-
-    `running` maps AVD names to their emulator serial. Booted simulators are
-    always ok; shutdown/booting entries get no check.
-    """
-    checks = _checks if checks is None else checks
-    running = running or {}
-    for d in devices:
-        if d.get("state") not in ("available", "booted"):
-            continue
-        if d["kind"] == "simulator":
-            check = check_ok()
-        elif d["platform"] == "ios":
-            check = checks.get(d["id"], "ios", d["id"])
-        elif d["id"].startswith(virtual_devices.AVD_PREFIX):
-            serial = running.get(d["id"][len(virtual_devices.AVD_PREFIX):])
-            check = checks.get(d["id"], "android", serial) if serial else None
-        else:
-            check = checks.get(d["id"], "android", d["id"])
-        if check is not None:
-            d["check"] = check
-    checks.forget_others({d["id"] for d in devices})
-    return devices
+    """device_checks.add_checks with this process's cached checks by default."""
+    return device_checks.add_checks(devices, running, _checks if checks is None else checks)
 
 
 _snapshot_cache = {"at": 0.0, "body": None}
@@ -1294,46 +999,9 @@ def adb_screen_size(serial):
     raise RuntimeError(f"could not parse screen size from: {out[:100]}")
 
 
-def parse_wm_density(output):
-    """dpi from `wm density` output; an `Override density` line wins."""
-    found = dict(re.findall(r"(Physical|Override) density:\s*(\d+)", output or ""))
-    dpi = found.get("Override") or found.get("Physical")
-    if not dpi:
-        raise RuntimeError(f"could not parse screen density from: {(output or '')[:100]}")
-    return int(dpi)
-
-
 def adb_screen_scale(serial):
     """Pixels per dp: the density in use / 160."""
     return parse_wm_density(adb(serial, "shell", "wm", "density")) / 160.0
-
-
-_BOUNDS = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
-
-
-def parse_uiautomator_elements(xml_text):
-    """Elements with a resource-id in a `uiautomator dump`, in device pixels.
-
-    The id drops any `<pkg>:id/` prefix, so a Compose testTag exposed with
-    testTagsAsResourceId reads the same as on iOS. The dump holds only nodes
-    shown on screen; nodes with no area are dropped too.
-    """
-    root = parse_device_xml(xml_text)
-    elements = []
-    for node in root.iter("node"):
-        rid = (node.get("resource-id") or "").strip()
-        m = _BOUNDS.fullmatch(node.get("bounds") or "")
-        if not rid or not m:
-            continue
-        x1, y1, x2, y2 = (int(v) for v in m.groups())
-        if x2 <= x1 or y2 <= y1:
-            continue
-        el = {"id": rid.split(":id/", 1)[-1], "x": x1, "y": y1, "w": x2 - x1, "h": y2 - y1}
-        label = node.get("text") or node.get("content-desc")
-        if label:
-            el["label"] = label
-        elements.append(el)
-    return elements
 
 
 def adb_ui_dump(serial):
@@ -1359,16 +1027,19 @@ def android_elements(serial):
 
 def adb_screenshot_png(serial):
     remote = f"/sdcard/mt_ctrl_shot_{uuid.uuid4().hex[:8]}.png"
-    adb(serial, "shell", "screencap", "-p", remote)
-    data = adb_bytes(serial, "exec-out", "cat", remote, timeout=60)
-    if data[:8] != b"\x89PNG\r\n\x1a\n":
-        raise RuntimeError("screencap returned non-PNG data "
-                           f"({len(data)} bytes)")
     try:
-        adb(serial, "shell", "rm", "-f", remote, timeout=10)
-    except Exception:
-        pass
-    return data
+        adb(serial, "shell", "screencap", "-p", remote)
+        data = adb_bytes(serial, "exec-out", "cat", remote, timeout=60)
+        if data[:8] != b"\x89PNG\r\n\x1a\n":
+            raise RuntimeError("screencap returned non-PNG data "
+                               f"({len(data)} bytes)")
+        return data
+    finally:
+        # Also on failure, so a bad capture doesn't leave files on the phone.
+        try:
+            adb(serial, "shell", "rm", "-f", remote, timeout=10)
+        except Exception:
+            pass
 
 
 def adb_install_apk(serial, local_path):
@@ -1384,28 +1055,6 @@ def adb_install_apk(serial, local_path):
     if r.returncode != 0 or "Success" not in (r.stdout or ""):
         raise RuntimeError("adb install failed: %s"
                            % ((r.stderr or r.stdout).strip()[:300]))
-
-
-def parse_launch_component(resolve_activity_output, package_name):
-    """Pick pkg/activity from `cmd package resolve-activity --brief` output.
-
-    Falls back to pkg/.MainActivity. Asking the device matters because an app's
-    activity class need not live under its applicationId.
-    """
-    prefix = f"{package_name}/"
-    for line in reversed((resolve_activity_output or "").splitlines()):
-        line = line.strip()
-        # The line goes back into a device shell command: only a plain
-        # pkg/activity name is used, anything else falls back.
-        if line.startswith(prefix) and LAUNCH_COMPONENT.fullmatch(line):
-            return line
-    return f"{package_name}/.MainActivity"
-
-
-def swipe_back_points(width, height):
-    """(x1, y1, x2, y2) of the edge swipe back on a width x height screen."""
-    y = height // 2
-    return SWIPE_BACK_START_PX, y, int(width * SWIPE_BACK_END_FRACTION), y
 
 
 def android_action(serial, action, params):
@@ -1448,7 +1097,7 @@ def android_action(serial, action, params):
         adb(serial, "shell", "input", "text", shlex.quote(text))
         return {"ok": True}
     if action == "delete":
-        for _ in range(max(1, int(params.get("count", 1)))):
+        for _ in range(delete_count(params)):
             adb(serial, "shell", "input", "keyevent", "67")  # KEYCODE_DEL
         return {"ok": True}
     if action == "dismiss-keyboard":
@@ -1543,93 +1192,6 @@ def detect_platform(dev_id, hint=""):
     return "ios"
 
 
-# Required parameters of each action; API.md lists the optional ones.
-ACTION_PARAMS = {
-    "tap": ("x", "y"),
-    "swipe": ("x1", "y1", "x2", "y2"),
-    "text": ("text",),
-    "delete": (),
-    "dismiss-keyboard": (),
-    "keyevent": ("code",),
-    "launch": ("bundle_id",),
-    "terminate": ("bundle_id",),
-    "clear-data": ("bundle_id",),
-    "unlock": (),
-    "long-press": ("x", "y"),
-    # Mobile system actions (the runner's `MOBILE:` steps and the Devices page
-    # buttons). The controller owns how each platform does them.
-    "home": (),
-    "back": (),
-    "recents": (),
-    "swipe-back": (),
-}
-# Android only: an iPhone has no back button, and WDA can't double-press Home
-# fast enough to open the App Switcher (each press blocks ~0.5 s).
-ANDROID_ONLY_ACTIONS = ("back", "recents")
-ANDROID_KEYCODES = {"home": "3", "back": "4", "recents": "187"}
-# Edge swipe back: from SWIPE_BACK_START_PX at mid-height to
-# SWIPE_BACK_END_FRACTION of the width, in SWIPE_BACK_MS. Android gesture
-# navigation and iOS navigation stacks treat it as Back.
-SWIPE_BACK_START_PX = 2
-SWIPE_BACK_END_FRACTION = 0.7
-SWIPE_BACK_MS = 300
-LONG_PRESS_DEFAULT_MS = 800
-LONG_PRESS_MS_RANGE = (50, 10000)  # the same range swipe is clamped to on Android
-# tap `count` (multi-tap gestures such as a triple tap) and iOS `interval_ms`,
-# the pause between one tap's release and the next touch.
-TAP_COUNT_RANGE = (1, 10)
-TAP_INTERVAL_DEFAULT_MS = 100
-TAP_INTERVAL_MS_RANGE = (0, 1000)
-TAP_HOLD_MS = 50
-_INTEGER_PARAMS = ("x", "y", "x1", "y1", "x2", "y2", "code", "count", "duration_ms")
-
-
-def validate_action(action, params):
-    """Reject a malformed action with a 400 before anything reaches a device."""
-    if action not in ACTION_PARAMS:
-        raise ApiError(400, "unknown_action", f"unknown action: {action!r}")
-    missing = [name for name in ACTION_PARAMS[action] if name not in params]
-    if missing:
-        raise ApiError(400, "invalid_request",
-                       f"{action} needs {', '.join(missing)}")
-    for name in _INTEGER_PARAMS:
-        if name in params:
-            try:
-                int(params[name])
-            except (TypeError, ValueError):
-                raise ApiError(400, "invalid_request",
-                               f"{name} must be an integer") from None
-    if "bundle_id" in params:
-        validate_bundle_id(params["bundle_id"])
-    if action == "long-press":
-        low, high = LONG_PRESS_MS_RANGE
-        optional_int(params, "duration_ms", LONG_PRESS_DEFAULT_MS, low, high)
-    if action == "tap":
-        tap_count(params)
-        tap_interval_ms(params)
-
-
-def tap_count(params):
-    low, high = TAP_COUNT_RANGE
-    return optional_int(params, "count", 1, low, high)
-
-
-def tap_interval_ms(params):
-    low, high = TAP_INTERVAL_MS_RANGE
-    return optional_int(params, "interval_ms", TAP_INTERVAL_DEFAULT_MS, low, high)
-
-
-def long_press_ms(params):
-    low, high = LONG_PRESS_MS_RANGE
-    return optional_int(params, "duration_ms", LONG_PRESS_DEFAULT_MS, low, high)
-
-
-def validate_bundle_id(bundle_id):
-    """adb joins its arguments into a device shell command, so only let real ids through."""
-    if not isinstance(bundle_id, str) or not BUNDLE_ID.fullmatch(bundle_id):
-        raise ApiError(400, "invalid_request", "invalid bundle_id")
-
-
 def do_action(udid, action, params):
     validate_action(action, params)
     if detect_platform(udid, params.get("platform")) == "android":
@@ -1646,7 +1208,7 @@ def do_action(udid, action, params):
         x1, y1 = px_to_pt(udid, params["x1"], params["y1"])
         x2, y2 = px_to_pt(udid, params["x2"], params["y2"])
         return w3c_swipe(udid, x1, y1, x2, y2,
-                         ms=params.get("duration_ms", 300))
+                         ms=int(params.get("duration_ms", 300)))
     if action == "long-press":
         x, y = px_to_pt(udid, params["x"], params["y"])
         return w3c_long_press(udid, x, y, ms=long_press_ms(params))
@@ -1654,8 +1216,8 @@ def do_action(udid, action, params):
         text = params.get("text", "")
         return mobile(udid, "mobile: keys", {"keys": list(text)}, timeout=90)
     if action == "delete":
-        count = max(1, int(params.get("count", 1)))
-        return mobile(udid, "mobile: keys", {"keys": ["\b"] * count}, timeout=90)
+        return mobile(udid, "mobile: keys", {"keys": ["\b"] * delete_count(params)},
+                      timeout=90)
     if action == "clear-data":
         return {"skipped": "iOS cannot clear app data; uninstall the app instead"}
     if action == "dismiss-keyboard":
@@ -1738,82 +1300,6 @@ def resolve_device(dev, boot=True):
 # ── HTTP server ──
 
 _streams = android_stream.StreamManager(ADB_BIN, log=log)
-
-
-def check_archive_members(archive, max_unpacked):
-    """Refuse a zip whose member names escape the extraction dir (absolute,
-    `..`, NUL, drive letters) or that unpacks to more than max_unpacked bytes.
-    Checked before ditto runs, since ditto doesn't promise either."""
-    try:
-        with zipfile.ZipFile(archive) as zf:
-            infos = zf.infolist()
-    except zipfile.BadZipFile:
-        raise ApiError(400, "invalid_app", "upload is not a valid zip archive") from None
-    total = 0
-    for info in infos:
-        name = info.filename.replace("\\", "/")
-        parts = name.split("/")
-        if name.startswith("/") or "\x00" in name or ".." in parts \
-                or (len(parts[0]) >= 2 and parts[0][1] == ":"):
-            raise ApiError(400, "invalid_app", f"unsafe path in archive: {info.filename[:100]!r}")
-        total += info.file_size
-        if total > max_unpacked:
-            raise ApiError(413, "body_too_large",
-                           f"archive unpacks to more than {max_unpacked} bytes")
-    return infos
-
-
-def extract_app_archive(archive, dest):
-    """Unpack an app archive into dest. ditto keeps the symlinks and exec bits
-    the code signature covers; zipfile (which loses them) is only for non-Macs."""
-    dest = Path(dest)
-    dest.mkdir(parents=True, exist_ok=True)
-    check_archive_members(archive, MAX_APP_BYTES * MAX_UNPACKED_FACTOR)
-    ditto = "/usr/bin/ditto"
-    if os.path.exists(ditto):
-        result = subprocess.run([ditto, "-x", "-k", str(archive), str(dest)],
-                                capture_output=True, text=True, timeout=300)
-        if result.returncode != 0:
-            raise RuntimeError(result.stderr.strip() or "ditto failed")
-        return
-    with zipfile.ZipFile(archive) as zf:
-        zf.extractall(dest)
-
-
-def find_app_bundle(root):
-    """Return the shallowest *.app directory under root, or None."""
-    level = [Path(root)]
-    while level:
-        dirs = sorted(c for parent in level for c in parent.iterdir()
-                      if c.is_dir() and not c.is_symlink())
-        apps = [d for d in dirs if d.suffix == ".app"]
-        if apps:
-            return apps[0]
-        level = dirs
-    return None
-
-
-_INSTALL_HINTS = (
-    (("provision", "0xe8008012", "not included"),
-     "the signing profile may not include this device; register its UDID with "
-     "the team and rebuild the IPA."),
-    (("signature", "not signed", "0xe8008015", "0xe8008016", "0xe8008018", "0xe8008019", "0xe800801c"),
-     "the app may not be validly signed for this device; a simulator or unsigned "
-     "build cannot be installed."),
-    (("developer mode",), "enable Developer Mode on the iPhone."),
-    (("passcode", "device is locked"), "unlock the iPhone."),
-    (("not paired", "pairing", "trust"), "trust this Mac on the iPhone."),
-)
-
-
-def describe_install_failure(out, err):
-    """Short devicectl failure text, with a next step when the cause is known."""
-    detail = "\n".join(part.strip() for part in (err or "", out or "") if part and part.strip())
-    lowered = detail.lower()
-    for needles, hint in _INSTALL_HINTS:
-        if any(needle in lowered for needle in needles):
-            return f"install failed: {hint} devicectl said: {detail[:400]}"
-    return f"install failed: {detail[:400]}"
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -2064,18 +1550,17 @@ class Handler(BaseHTTPRequestHandler):
             body = self._read_json()
             requested = m.group(1)
             dev = resolve_device(requested)
+            # `hold`: no idle shutdown mid-recording; record_stop releases it.
             if detect_platform(dev) == "android":
                 token = android_record_start(
-                    dev, optional_int(body, "time_limit", None, 0, 24 * 3600))
+                    dev, optional_int(body, "time_limit", None, 0, 24 * 3600),
+                    hold=requested)
             else:
                 token = record_start(dev, fps=optional_int(body, "fps", 30, 1, 120),
-                                     codec=optional_int(body, "codec", 0, 0, 10))
+                                     codec=optional_int(body, "codec", 0, 0, 10),
+                                     hold=requested)
             with _recordings_lock:
-                entry = _recordings.get(token, {})
-                replaced = list(entry.get("replaced", []))
-                if entry:
-                    entry["hold"] = requested
-            _virtual.hold(requested)  # no idle shutdown mid-recording
+                replaced = list(_recordings.get(token, {}).get("replaced", []))
             return self._send_json(200, {"ok": True, "token": token, "replaced": replaced})
         m = re.fullmatch(r"/recordings/([^/]+)/stop", path)
         if m:
@@ -2227,131 +1712,30 @@ class Handler(BaseHTTPRequestHandler):
         return {"ok": True, "platform": "ios", **info}
 
 
-APP_NAME_MAX = 200
+# ── App installs ──
+# The logic lives in app_install.py; these bind it to this process's settings
+# (looked up per call, so tests can patch them).
 
-
-def checked_app_id(value):
-    """The app id if it passes the same rule as validate_bundle_id, else None."""
-    if isinstance(value, str) and BUNDLE_ID.fullmatch(value):
-        return value
-    return None
-
-
-def checked_app_name(value):
-    """A display name: a non-empty string without control characters, else None."""
-    if not isinstance(value, str):
-        return None
-    value = value.strip()
-    if not value or len(value) > APP_NAME_MAX or any(ord(c) < 32 or ord(c) == 127 for c in value):
-        return None
-    return value
-
-
-def ios_app_info(app_dir):
-    """{app_id, app_name} from a .app's Info.plist; None for anything unreadable.
-    Never raises: a bad plist must not fail the install."""
-    import plistlib
-    try:
-        with open(Path(app_dir) / "Info.plist", "rb") as f:
-            plist = plistlib.load(f)
-        if not isinstance(plist, dict):
-            raise ValueError("Info.plist is not a dictionary")
-    except Exception as e:
-        log(f"[install] could not read Info.plist of {Path(app_dir).name}: {e}")
-        return {"app_id": None, "app_name": None}
-    app_id = checked_app_id(plist.get("CFBundleIdentifier"))
-    if app_id is None:
-        log(f"[install] {Path(app_dir).name}: no valid CFBundleIdentifier in Info.plist")
-    name = checked_app_name(plist.get("CFBundleDisplayName")) or \
-        checked_app_name(plist.get("CFBundleName"))
-    return {"app_id": app_id, "app_name": name}
-
-
-def _version_key(name):
-    """(35, 0, 0) for "35.0.0"; a dir without a leading number sorts first."""
-    m = re.match(r"\d+(?:\.\d+)*", name)
-    return tuple(int(p) for p in m.group().split(".")) if m else ()
+def extract_app_archive(archive, dest):
+    """app_install.extract_app_archive capped at MAX_UNPACKED_FACTOR uploads."""
+    return app_install.extract_app_archive(archive, dest, MAX_APP_BYTES * MAX_UNPACKED_FACTOR)
 
 
 def find_aapt2(android_home=None, override=None):
-    """AAPT2_BIN if set, else the highest-versioned build-tools/*/aapt2 (by
-    version tuple, so 100.0.0 beats 99.0.0). None when there is none."""
-    override = AAPT2_BIN if override is None else override
-    if override:
-        return override
-    tools = Path(android_home or ANDROID_HOME) / "build-tools"
-    try:
-        dirs = [d for d in tools.iterdir() if d.is_dir()]
-    except OSError:
-        return None
-    for d in sorted(dirs, key=lambda d: (_version_key(d.name), d.name), reverse=True):
-        candidate = d / "aapt2"
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return str(candidate)
-    return None
-
-
-def _aapt2_dump(aapt2, what, apk_path):
-    r = subprocess.run([aapt2, "dump", what, str(apk_path)], capture_output=True,
-                       text=True, errors="replace", timeout=AAPT2_TIMEOUT_SECS)
-    if r.returncode != 0:
-        detail = (r.stderr or r.stdout).strip().splitlines()
-        raise RuntimeError(f"aapt2 dump {what} exited {r.returncode}"
-                           + (f": {detail[-1][:200]}" if detail else ""))
-    return r.stdout
-
-
-def parse_aapt2_packagename(stdout):
-    """The first non-empty stdout line of `aapt2 dump packagename`."""
-    for line in (stdout or "").splitlines():
-        if line.strip():
-            return line.strip()
-    return None
-
-
-def parse_aapt2_label(stdout):
-    """X from the `application-label:'X'` line of `aapt2 dump badging` (the
-    default label, not the per-locale application-label-xx lines)."""
-    for line in (stdout or "").splitlines():
-        if line.startswith("application-label:'") and line.rstrip().endswith("'"):
-            return line.rstrip()[len("application-label:'"):-1]
-    return None
+    """AAPT2_BIN if set, else the highest-versioned build-tools/*/aapt2 under
+    ANDROID_HOME. None when there is none."""
+    return app_install.find_aapt2(android_home or ANDROID_HOME,
+                                  AAPT2_BIN if override is None else override)
 
 
 def apk_app_info(apk_path, aapt2=None):
-    """{app_id, app_name} of an .apk via aapt2; None when aapt2 is missing or
-    fails. Never raises: this must not fail an install that already worked."""
-    aapt2 = aapt2 or find_aapt2()
-    if not aapt2:
-        log("[install] aapt2 not found (set AAPT2_BIN or install Android build-tools); "
-            "app_id is null")
-        return {"app_id": None, "app_name": None}
-    try:
-        raw = parse_aapt2_packagename(_aapt2_dump(aapt2, "packagename", apk_path))
-    except (OSError, RuntimeError, subprocess.SubprocessError) as e:
-        log(f"[install] aapt2 could not read the package name: {e}")
-        return {"app_id": None, "app_name": None}
-    app_id = checked_app_id(raw)
-    if app_id is None:
-        log(f"[install] aapt2 returned an invalid package name: {raw!r:.100}")
-        return {"app_id": None, "app_name": None}
-    try:
-        name = checked_app_name(parse_aapt2_label(_aapt2_dump(aapt2, "badging", apk_path)))
-    except (OSError, RuntimeError, subprocess.SubprocessError) as e:
-        log(f"[install] aapt2 could not read the app label: {e}")
-        name = None
-    return {"app_id": app_id, "app_name": name}
+    """{app_id, app_name} of an .apk, with find_aapt2() unless `aapt2` is given."""
+    return app_install.apk_app_info(apk_path, aapt2 or find_aapt2())
 
 
-def app_platforms(app_dir):
-    """CFBundleSupportedPlatforms of a .app (e.g. ["iPhoneSimulator"]), [] if unreadable."""
-    import plistlib
-    try:
-        with open(Path(app_dir) / "Info.plist", "rb") as f:
-            value = plistlib.load(f).get("CFBundleSupportedPlatforms") or []
-    except Exception:
-        return []
-    return [str(v) for v in value] if isinstance(value, list) else []
+def clean_app_dir(app_dir=None):
+    """Remove upload leftovers from app_dir (default APP_DIR)."""
+    return app_install.clean_app_dir(app_dir or APP_DIR)
 
 
 def install_on_simulator(udid, app_dir):
@@ -2365,24 +1749,6 @@ def install_on_simulator(udid, app_dir):
     except RuntimeError as e:
         raise ApiError(502, "install_failed", f"install failed: {e}") from None
     return {"ok": True, "platform": "ios"}
-
-
-def clean_app_dir(app_dir=None):
-    """Remove uploads left by a previous run (e.g. killed mid-install).
-    Called at startup, before any request can be using APP_DIR."""
-    app_dir = Path(app_dir or APP_DIR)
-    if not app_dir.is_dir():
-        return []
-    removed = []
-    for child in app_dir.iterdir():
-        if not child.name.startswith(("install_", "upload_")):
-            continue
-        if child.is_dir() and not child.is_symlink():
-            shutil.rmtree(child, ignore_errors=True)
-        else:
-            child.unlink(missing_ok=True)
-        removed.append(child.name)
-    return removed
 
 
 class ControllerServer(ThreadingHTTPServer):

@@ -20,7 +20,12 @@ Clients are the viewer and test runner in MonkeyTester. The API is the only coup
 
 | File | Responsibility |
 |---|---|
-| `device_controller.py` | Startup checks, HTTP routes, validation, Appium sessions, adb and devicectl calls, recordings |
+| `device_controller.py` | Entry point: settings, HTTP routes (`Handler`), Appium sessions, adb and devicectl calls, recordings, device listing. Re-exports every name of the modules below, so `device_controller.<name>` still works |
+| `validation.py` | `ApiError`, id/bundle-id patterns, the bind/token and `APPIUM_URL` startup checks, `safe_path_under`, and `validate_action` with the per-action parameter rules. No device access |
+| `device_parsers.py` | Parsers for tool output: `devicectl` tables, PNG size, XCUITest page source, `uiautomator dump`, adb mDNS, `wm density`, launch component; the swipe-back points |
+| `device_checks.py` | The `check` of `GET /devices`: lock probes (`devicectl` lockState, adb keyguard) and `DeviceChecks`, the cached background runner. `device_controller` binds the probes to its own `devicectl`/`ADB_BIN` |
+| `app_install.py` | App uploads: archive member checks and unpacking, finding the `.app`, install failure hints, `app_id`/`app_name` from Info.plist or aapt2, upload leftovers at startup. Settings are passed in by `device_controller` |
+| `logutil.py` | The shared `log()` line format |
 | `virtual_devices.py` | iOS simulators and Android AVDs: listing, stable ids, boot on demand, idle shutdown |
 | `android_stream.py` | One shared `screenrecord | ffmpeg` capture per Android device, for streams and recordings |
 | `ios_stream.py` | Reads WebDriverAgent's MJPEG stream into bare JPEGs, and the screenshot-polling fallback |
@@ -67,7 +72,9 @@ Ids go through the same rule as `validate_bundle_id`. Anything unreadable become
 one log line; it never fails an install that adb or devicectl already finished.
 
 A stream sends its headers only once it has its first frame, so a failure to reach the device is
-still a JSON error. After that, a failure can only close the connection, so it's logged.
+still a JSON error (an Android capture gives up after 20 seconds without a picture,
+`android_stream.FIRST_FRAME_SECS`). After that, a failure can only close the connection, so it's
+logged.
 
 Actions are validated by `validate_action` before anything reaches a device. This also keeps
 input out of the device shell: `adb shell` joins its arguments into a command line, so bundle

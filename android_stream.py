@@ -15,6 +15,8 @@ import time
 # screenrecord stops by itself at about 180 s, so restart just before that.
 SCREENRECORD_TIME_LIMIT = 170
 MAX_BUFFERED_BYTES = 5_000_000
+# Longest a new stream waits for its first picture before giving up.
+FIRST_FRAME_SECS = 20.0
 
 
 def extract_frames(buf):
@@ -256,22 +258,32 @@ class StreamManager:
                 del self._captures[serial]
                 capture.stop()
 
-    def frames(self, serial, idle_resend_secs=1.0):
+    def frames(self, serial, idle_resend_secs=1.0, first_frame_secs=FIRST_FRAME_SECS):
         """Yield JPEG frames until the consumer stops iterating.
 
         screenrecord only emits when the screen changes, so the last frame is
         re-sent while the screen is idle; otherwise viewers would stall.
+        Raises RuntimeError when no frame comes within `first_frame_secs` (the
+        device can't be reached), instead of waiting, and keeping the capture
+        restarting adb, for as long as the client stays connected.
         """
         capture = self.acquire(serial)
         try:
             last_seq = -1
+            deadline = time.monotonic() + first_frame_secs
             while not capture.stop_event.is_set():
                 with capture.changed:
                     if capture.seq == last_seq:
-                        capture.changed.wait(timeout=idle_resend_secs)
+                        wait = idle_resend_secs if deadline is None else min(
+                            idle_resend_secs, max(0.01, deadline - time.monotonic()))
+                        capture.changed.wait(timeout=wait)
                     frame, last_seq = capture.frame, capture.seq
                 if frame is not None:
+                    deadline = None
                     yield frame
+                elif deadline is not None and time.monotonic() >= deadline:
+                    raise RuntimeError(f"no picture from {serial} in {first_frame_secs:g}s; "
+                                       "is the device connected and unlocked?")
         finally:
             self.release(serial)
 
