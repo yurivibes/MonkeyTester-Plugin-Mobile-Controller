@@ -115,11 +115,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import android_stream
+import device_checks
 import ios_stream
 import virtual_devices
 from docs_page import docs_html
-# Validation and parsing live in validation.py and device_parsers.py; re-exported so
-# `device_controller.X` keeps working.
+# Validation, device checks and parsing live in validation.py, device_checks.py and
+# device_parsers.py; re-exported so `device_controller.X` keeps working.
+from device_checks import (  # noqa: F401
+    ANDROID_LOCK_SHELL, DEVICE_CHECK_REASON_MAX, DEVICE_CHECK_TIMEOUT_SECS, DEVICE_CHECK_TTL_SECS,
+    _ANDROID_LOCKED, _check_reason, check_error, check_ok)
 from device_parsers import (  # noqa: F401
     parse_adb_mdns_connect_services, parse_adb_mdns_connect_targets, parse_device_xml,
     parse_devicectl_devices, parse_devicectl_names, parse_launch_component,
@@ -166,9 +170,6 @@ MAX_APP_BYTES = _upload_cap_bytes(os.environ.get("CONTROLLER_MAX_UPLOAD_MB", "20
 MAX_UNPACKED_FACTOR = 4
 VIDEO_RETENTION_SECS = 24 * 60 * 60
 DEVICE_SNAPSHOT_TTL_SECS = 1.0
-DEVICE_CHECK_TTL_SECS = 10.0  # how long a lock/error check result is reused
-DEVICE_CHECK_TIMEOUT_SECS = 8  # longest one devicectl/adb check may run
-DEVICE_CHECK_REASON_MAX = 200
 ANDROID_SERIALS_TTL_SECS = 3.0
 
 
@@ -919,138 +920,33 @@ def device_list(udids, android, virtual=(), hidden=()):
 
 
 # ── Device checks (locked / error) ──
-
-def _check_reason(text):
-    """One line of at most DEVICE_CHECK_REASON_MAX characters."""
-    text = " ".join(str(text or "").split())
-    return text[:DEVICE_CHECK_REASON_MAX]
-
-
-def check_ok():
-    return {"status": "ok", "reason": ""}
-
-
-def check_error(reason):
-    return {"status": "error", "reason": _check_reason(reason) or "check failed"}
-
+# The logic lives in device_checks.py; these bind its probes to this
+# process's devicectl and ADB_BIN (looked up per call, so tests can patch them).
 
 def ios_lock_check(udid, timeout=None):
     """`check` of an iPhone from `devicectl device info lockState`."""
-    timeout = DEVICE_CHECK_TIMEOUT_SECS if timeout is None else timeout
-    with tempfile.TemporaryDirectory(prefix="mt-lockstate-") as tmp:
-        path = os.path.join(tmp, "lockstate.json")
-        rc, out, err = devicectl("device", "info", "lockState", "--device", udid,
-                                 "--json-output", path, timeout=timeout, quiet=True)
-        if rc != 0:
-            return check_error(err or out or f"devicectl exited with {rc}")
-        try:
-            with open(path) as f:
-                passcode = json.load(f)["result"]["passcodeRequired"]
-        except (OSError, ValueError, KeyError, TypeError) as e:
-            return check_error(f"devicectl lockState output unreadable: {e}")
-    if passcode is True:
-        return {"status": "locked", "reason": "passcode lock"}
-    return check_ok()
-
-
-ANDROID_LOCK_SHELL = "dumpsys window | grep -E 'mIsShowing=|mDreamingLockscreen='"
-_ANDROID_LOCKED = re.compile(r"\b(mIsShowing|mDreamingLockscreen)=true\b")
+    return device_checks.ios_lock_check(udid, devicectl, timeout)
 
 
 def android_lock_check(serial, timeout=None):
-    """`check` of an Android phone or emulator from the keyguard lines of
-    `dumpsys window`."""
-    timeout = DEVICE_CHECK_TIMEOUT_SECS if timeout is None else timeout
-    try:
-        result = subprocess.run([ADB_BIN, "-s", serial, "shell", ANDROID_LOCK_SHELL],
-                                capture_output=True, text=True, timeout=timeout)
-    except FileNotFoundError:
-        return check_error(f"adb: not found at {ADB_BIN}")
-    except subprocess.TimeoutExpired:
-        return check_error(f"adb: timed out after {timeout}s")
-    except Exception as e:
-        return check_error(f"adb: {e}")
-    err = (result.stderr or "").strip()
-    if result.returncode != 0 and err:
-        # e.g. "adb: device offline", "error: device 'X' not found"
-        err = re.sub(r"^(adb: )?(error: )?", "", err)
-        return check_error(f"adb: {err}")
-    if _ANDROID_LOCKED.search(result.stdout or ""):
-        return {"status": "locked", "reason": "lock screen showing"}
-    return check_ok()  # grep found no keyguard line (exit 1, no stderr): nothing locks it
+    """`check` of an Android phone or emulator from `dumpsys window`."""
+    return device_checks.android_lock_check(serial, ADB_BIN, timeout)
 
 
-class DeviceChecks:
-    """Cached per-device checks that never block the caller.
-
-    `get` answers the last result (None before the first one) and, when that
-    is older than `ttl` or missing, starts one background probe for the
-    device (never two at once for the same device).
-    """
+class DeviceChecks(device_checks.DeviceChecks):
+    """device_checks.DeviceChecks probing with ios_lock_check/android_lock_check
+    unless `probes` says otherwise."""
 
     def __init__(self, ttl=None, probes=None):
-        self.ttl = ttl
-        self.probes = probes or {"ios": ios_lock_check, "android": android_lock_check}
-        self._lock = threading.Lock()
-        self._results = {}  # (dev_id, kind, target) -> (monotonic time, check)
-        self._running = set()
-
-    def get(self, dev_id, kind, target):
-        key = (dev_id, kind, target)
-        ttl = DEVICE_CHECK_TTL_SECS if self.ttl is None else self.ttl
-        with self._lock:
-            at, check = self._results.get(key, (None, None))
-            stale = at is None or time.monotonic() - at >= ttl
-            if stale and key not in self._running:
-                self._running.add(key)
-                threading.Thread(target=self._probe, args=(key,), daemon=True,
-                                 name=f"check-{dev_id}").start()
-        return dict(check) if check else None
-
-    def _probe(self, key):
-        _dev_id, kind, target = key
-        try:
-            check = self.probes[kind](target)
-        except Exception as e:
-            check = check_error(str(e))
-        with self._lock:
-            self._results[key] = (time.monotonic(), check)
-            self._running.discard(key)
-
-    def forget_others(self, keep):
-        """Drop results of devices no longer listed."""
-        with self._lock:
-            for key in [k for k in self._results if k[0] not in keep]:
-                del self._results[key]
+        super().__init__(ttl, probes or {"ios": ios_lock_check, "android": android_lock_check})
 
 
 _checks = DeviceChecks()
 
 
 def add_checks(devices, running=None, checks=None):
-    """Adds `check` to every available/booted entry that has a result.
-
-    `running` maps AVD names to their emulator serial. Booted simulators are
-    always ok; shutdown/booting entries get no check.
-    """
-    checks = _checks if checks is None else checks
-    running = running or {}
-    for d in devices:
-        if d.get("state") not in ("available", "booted"):
-            continue
-        if d["kind"] == "simulator":
-            check = check_ok()
-        elif d["platform"] == "ios":
-            check = checks.get(d["id"], "ios", d["id"])
-        elif d["id"].startswith(virtual_devices.AVD_PREFIX):
-            serial = running.get(d["id"][len(virtual_devices.AVD_PREFIX):])
-            check = checks.get(d["id"], "android", serial) if serial else None
-        else:
-            check = checks.get(d["id"], "android", d["id"])
-        if check is not None:
-            d["check"] = check
-    checks.forget_others({d["id"] for d in devices})
-    return devices
+    """device_checks.add_checks with this process's cached checks by default."""
+    return device_checks.add_checks(devices, running, _checks if checks is None else checks)
 
 
 _snapshot_cache = {"at": 0.0, "body": None}
