@@ -67,7 +67,9 @@ Ids go through the same rule as `validate_bundle_id`. Anything unreadable become
 one log line; it never fails an install that adb or devicectl already finished.
 
 A stream sends its headers only once it has its first frame, so a failure to reach the device is
-still a JSON error. After that, a failure can only close the connection, so it's logged.
+still a JSON error (an Android capture gives up after 20 seconds without a picture,
+`android_stream.FIRST_FRAME_SECS`). After that, a failure can only close the connection, so it's
+logged.
 
 Actions are validated by `validate_action` before anything reaches a device. This also keeps
 input out of the device shell: `adb shell` joins its arguments into a command line, so bundle

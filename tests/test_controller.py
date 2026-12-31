@@ -160,6 +160,27 @@ class CaptureLatencyTests(unittest.TestCase):
             self.assertEqual(total + more, 3, cut)
 
 
+class StreamFirstFrameTests(unittest.TestCase):
+    def test_unreachable_device_fails_instead_of_waiting_forever(self):
+        """adb that never yields a picture: the stream must raise (so the
+        client gets a JSON error) and stop the capture, not hang."""
+        manager = android_stream.StreamManager("/bin/false", log=lambda *_: None)
+        outcome = {}
+
+        def consume():
+            try:
+                next(manager.frames(SERIAL, first_frame_secs=0.5))
+                outcome["result"] = "frame"
+            except Exception as e:  # noqa: BLE001 - recorded for the assertion
+                outcome["result"] = e
+        worker = threading.Thread(target=consume, daemon=True)
+        worker.start()
+        worker.join(10)
+        self.assertFalse(worker.is_alive(), "stream waited forever for a first frame")
+        self.assertIsInstance(outcome.get("result"), RuntimeError)
+        self.assertEqual(manager._captures, {}, "capture left running")
+
+
 class AndroidRecordingTests(unittest.TestCase):
     """Recordings are made by screenrecord on the (fake) phone."""
 
