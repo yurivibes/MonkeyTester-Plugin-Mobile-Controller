@@ -370,7 +370,11 @@ class IosStreamServiceTests(unittest.TestCase):
             wda.close()
         self.assertEqual(ctype, "multipart/x-mixed-replace; boundary=frame")
         self.assertEqual(parts, [("image/jpeg", jpeg(b"1")), ("image/jpeg", jpeg(b"2"))])
-        url, payload = settings[0]
+        # Only the settings call: a polling stream left over from an earlier
+        # test can still be taking a screenshot through http_json meanwhile.
+        calls = [(u, p) for u, p in settings if u.endswith("/appium/settings")]
+        self.assertEqual(len(calls), 1, settings)
+        url, payload = calls[0]
         self.assertTrue(url.endswith("/session/S/appium/settings"))
         self.assertEqual(set(payload["settings"]), {
             "mjpegServerFramerate", "mjpegScalingFactor", "mjpegServerScreenshotQuality"})
