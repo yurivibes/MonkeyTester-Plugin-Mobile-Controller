@@ -876,8 +876,13 @@ _recordings = {}  # token -> {"path", "udid", "done", "finished", ...}
 _recordings_lock = threading.Lock()
 
 
-def _reserve_recording(udid):
+def _reserve_recording(udid, hold=None):
     """Claim the device for a new recording, atomically. Returns (token, entry).
+
+    `hold` is the id to keep awake (no idle shutdown) while it records. It is
+    held here, before the entry can be seen, so a stop that comes in at any
+    point afterwards (another start taking over, a concurrent stop) releases
+    exactly that hold.
 
     One recording per device. A start on a device that still has an unfinished
     recording takes it over: the old one is stopped first (its video stays
@@ -890,7 +895,10 @@ def _reserve_recording(udid):
                  if r["udid"] == udid and not r["done"]]
         token = uuid.uuid4().hex[:12]
         entry = {"path": str(VIDEO_DIR / f"{token}.mp4"), "udid": udid,
-                 "done": False, "finished": None, "replaced": [t for t, _ in stale]}
+                 "done": False, "finished": None, "replaced": [t for t, _ in stale],
+                 "hold": hold}
+        if hold:
+            _virtual.hold(hold)
         _recordings[token] = entry
     for old, _ in stale:
         log(f"recording {old} on {udid} was never stopped; stopping it for {token}")
@@ -901,14 +909,23 @@ def _reserve_recording(udid):
     return token, entry
 
 
-def record_start(udid, fps=30, codec=0):
+def _abandon_recording(token):
+    """Forget a recording whose start failed, releasing its hold unless a
+    concurrent stop already did."""
+    with _recordings_lock:
+        entry = _recordings.pop(token, None)
+    if entry and not entry["done"] and entry.get("hold"):
+        _virtual.release(entry["hold"])
+
+
+def record_start(udid, fps=30, codec=0, hold=None):
     """Start the driver's XCTest screen recorder (no ffmpeg/devicectl).
 
     Requires the Appium backing the session to allow the
     `xcuitest:xctest_screen_record` insecure feature — the Appium spawned
     by this controller is started with it (see APPIUM_ALLOW_INSECURE).
     """
-    token, entry = _reserve_recording(udid)
+    token, entry = _reserve_recording(udid, hold)
     try:
         v = mobile(udid, "mobile: startXCTestScreenRecording",
                    {"fps": int(fps), "codec": int(codec)}, timeout=120)
@@ -918,21 +935,19 @@ def record_start(udid, fps=30, codec=0):
                 "session started with --allow-insecure "
                 f"xcuitest:xctest_screen_record? {str(v)[:200]}")
     except Exception:
-        with _recordings_lock:
-            _recordings.pop(token, None)
+        _abandon_recording(token)
         raise
     entry["uuid"] = v["uuid"]
     return token
 
 
-def android_record_start(serial, time_limit=None):
-    token, entry = _reserve_recording(serial)
+def android_record_start(serial, time_limit=None, hold=None):
+    token, entry = _reserve_recording(serial, hold)
     try:
         entry["recorder"] = android_stream.AndroidRecording(
             ADB_BIN, serial, entry["path"], time_limit, log=log)
     except Exception:
-        with _recordings_lock:
-            _recordings.pop(token, None)
+        _abandon_recording(token)
         raise
     return token
 
@@ -1359,16 +1374,19 @@ def android_elements(serial):
 
 def adb_screenshot_png(serial):
     remote = f"/sdcard/mt_ctrl_shot_{uuid.uuid4().hex[:8]}.png"
-    adb(serial, "shell", "screencap", "-p", remote)
-    data = adb_bytes(serial, "exec-out", "cat", remote, timeout=60)
-    if data[:8] != b"\x89PNG\r\n\x1a\n":
-        raise RuntimeError("screencap returned non-PNG data "
-                           f"({len(data)} bytes)")
     try:
-        adb(serial, "shell", "rm", "-f", remote, timeout=10)
-    except Exception:
-        pass
-    return data
+        adb(serial, "shell", "screencap", "-p", remote)
+        data = adb_bytes(serial, "exec-out", "cat", remote, timeout=60)
+        if data[:8] != b"\x89PNG\r\n\x1a\n":
+            raise RuntimeError("screencap returned non-PNG data "
+                               f"({len(data)} bytes)")
+        return data
+    finally:
+        # Also on failure, so a bad capture doesn't leave files on the phone.
+        try:
+            adb(serial, "shell", "rm", "-f", remote, timeout=10)
+        except Exception:
+            pass
 
 
 def adb_install_apk(serial, local_path):
@@ -2079,18 +2097,17 @@ class Handler(BaseHTTPRequestHandler):
             body = self._read_json()
             requested = m.group(1)
             dev = resolve_device(requested)
+            # `hold`: no idle shutdown mid-recording; record_stop releases it.
             if detect_platform(dev) == "android":
                 token = android_record_start(
-                    dev, optional_int(body, "time_limit", None, 0, 24 * 3600))
+                    dev, optional_int(body, "time_limit", None, 0, 24 * 3600),
+                    hold=requested)
             else:
                 token = record_start(dev, fps=optional_int(body, "fps", 30, 1, 120),
-                                     codec=optional_int(body, "codec", 0, 0, 10))
+                                     codec=optional_int(body, "codec", 0, 0, 10),
+                                     hold=requested)
             with _recordings_lock:
-                entry = _recordings.get(token, {})
-                replaced = list(entry.get("replaced", []))
-                if entry:
-                    entry["hold"] = requested
-            _virtual.hold(requested)  # no idle shutdown mid-recording
+                replaced = list(_recordings.get(token, {}).get("replaced", []))
             return self._send_json(200, {"ok": True, "token": token, "replaced": replaced})
         m = re.fullmatch(r"/recordings/([^/]+)/stop", path)
         if m:

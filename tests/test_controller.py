@@ -464,6 +464,26 @@ class ServiceTests(unittest.TestCase):
                 {"ok": True})
         self.assertEqual(sent[0]["actions"][0]["duration"], 400)
 
+    def test_failed_screenshot_is_removed_from_the_phone(self):
+        with patch.object(controller, "adb_bytes", return_value=b"not a png"):
+            status, error = self.error_of("GET", f"/devices/{SERIAL}/frame")
+        self.assertEqual((status, error["code"]), (502, "device_error"))
+        self.assertIn("shell rm -f /sdcard/mt_ctrl_shot_", self.adb_log.read_text(),
+                      "screenshot left on the phone")
+
+    def test_recording_stopped_while_starting_releases_its_hold(self):
+        """A stop (or a takeover) that lands between the start and the reply
+        must not leave the device held awake forever."""
+        real_start = controller.android_record_start
+
+        def start_then_stop(*args, **kwargs):
+            token = real_start(*args, **kwargs)
+            controller.record_stop(token)  # a concurrent stop in that window
+            return token
+        with patch.object(controller, "android_record_start", side_effect=start_then_stop):
+            self.post(f"/devices/{SERIAL}/recordings", {})
+        self.assertEqual(controller._virtual._busy.get(SERIAL), None)
+
     def test_ios_tap_count_is_one_pointer_sequence(self):
         sent = []
         with patch.object(controller, "get_session", return_value="S"), \
