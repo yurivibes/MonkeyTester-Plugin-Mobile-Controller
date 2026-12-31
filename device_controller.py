@@ -341,7 +341,7 @@ def optional_int(body, name, default=None, low=None, high=None):
         raise ApiError(400, "invalid_request", f"{name} must be an integer")
     try:
         value = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):  # OverflowError: JSON Infinity
         raise ApiError(400, "invalid_request", f"{name} must be an integer") from None
     if (low is not None and value < low) or (high is not None and value > high):
         raise ApiError(400, "invalid_request", f"{name} must be between {low} and {high}")
@@ -1448,7 +1448,7 @@ def android_action(serial, action, params):
         adb(serial, "shell", "input", "text", shlex.quote(text))
         return {"ok": True}
     if action == "delete":
-        for _ in range(max(1, int(params.get("count", 1)))):
+        for _ in range(delete_count(params)):
             adb(serial, "shell", "input", "keyevent", "67")  # KEYCODE_DEL
         return {"ok": True}
     if action == "dismiss-keyboard":
@@ -1581,6 +1581,9 @@ TAP_COUNT_RANGE = (1, 10)
 TAP_INTERVAL_DEFAULT_MS = 100
 TAP_INTERVAL_MS_RANGE = (0, 1000)
 TAP_HOLD_MS = 50
+# Each Android backspace is one `adb shell` call: an unbounded count would hold
+# a request thread (and the device) for as long as the client liked.
+DELETE_COUNT_MAX = 1000
 _INTEGER_PARAMS = ("x", "y", "x1", "y1", "x2", "y2", "code", "count", "duration_ms")
 
 
@@ -1596,9 +1599,11 @@ def validate_action(action, params):
         if name in params:
             try:
                 int(params[name])
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):  # OverflowError: JSON Infinity
                 raise ApiError(400, "invalid_request",
                                f"{name} must be an integer") from None
+    if action == "text" and not isinstance(params["text"], str):
+        raise ApiError(400, "invalid_request", "text must be a string")
     if "bundle_id" in params:
         validate_bundle_id(params["bundle_id"])
     if action == "long-press":
@@ -1607,6 +1612,16 @@ def validate_action(action, params):
     if action == "tap":
         tap_count(params)
         tap_interval_ms(params)
+    if action == "delete":
+        delete_count(params)
+
+
+def delete_count(params):
+    """Backspaces to send: at most DELETE_COUNT_MAX; 0 or less still means one."""
+    count = optional_int(params, "count", 1)
+    if count > DELETE_COUNT_MAX:
+        raise ApiError(400, "invalid_request", f"count must be at most {DELETE_COUNT_MAX}")
+    return max(1, count)
 
 
 def tap_count(params):
@@ -1646,7 +1661,7 @@ def do_action(udid, action, params):
         x1, y1 = px_to_pt(udid, params["x1"], params["y1"])
         x2, y2 = px_to_pt(udid, params["x2"], params["y2"])
         return w3c_swipe(udid, x1, y1, x2, y2,
-                         ms=params.get("duration_ms", 300))
+                         ms=int(params.get("duration_ms", 300)))
     if action == "long-press":
         x, y = px_to_pt(udid, params["x"], params["y"])
         return w3c_long_press(udid, x, y, ms=long_press_ms(params))
@@ -1654,8 +1669,8 @@ def do_action(udid, action, params):
         text = params.get("text", "")
         return mobile(udid, "mobile: keys", {"keys": list(text)}, timeout=90)
     if action == "delete":
-        count = max(1, int(params.get("count", 1)))
-        return mobile(udid, "mobile: keys", {"keys": ["\b"] * count}, timeout=90)
+        return mobile(udid, "mobile: keys", {"keys": ["\b"] * delete_count(params)},
+                      timeout=90)
     if action == "clear-data":
         return {"skipped": "iOS cannot clear app data; uninstall the app instead"}
     if action == "dismiss-keyboard":

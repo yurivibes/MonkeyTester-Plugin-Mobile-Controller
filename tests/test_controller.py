@@ -417,6 +417,53 @@ class ServiceTests(unittest.TestCase):
             self.assertEqual((status, error["code"]), (400, "invalid_request"), bad)
         self.assertNotIn("input tap", self.adb_log.read_text())
 
+    def test_non_finite_numbers_are_400(self):
+        # json accepts Infinity; int(inf) raises OverflowError, which used to be a 502.
+        for bad in ({"action": "tap", "x": float("inf"), "y": 2},
+                    {"action": "long-press", "x": 1, "y": 2, "duration_ms": float("-inf")},
+                    {"action": "tap", "x": 1, "y": 2, "count": float("inf")}):
+            status, error = self.error_of("POST", f"/devices/{SERIAL}/actions", bad)
+            self.assertEqual((status, error["code"]), (400, "invalid_request"), bad)
+        self.assertNotIn("input", self.adb_log.read_text())
+
+    def test_text_must_be_a_string(self):
+        for bad in (123, None, ["a"], {"a": 1}):
+            status, error = self.error_of("POST", f"/devices/{SERIAL}/actions",
+                                          {"action": "text", "text": bad})
+            self.assertEqual((status, error["code"]), (400, "invalid_request"), bad)
+        self.assertNotIn("input text", self.adb_log.read_text())
+
+    def test_delete_count_is_bounded(self):
+        status, error = self.error_of("POST", f"/devices/{SERIAL}/actions",
+                                      {"action": "delete", "count": controller.DELETE_COUNT_MAX + 1})
+        self.assertEqual((status, error["code"]), (400, "invalid_request"))
+        self.assertNotIn("keyevent 67", self.adb_log.read_text())
+        self.action("delete", count=2)
+        self.assertEqual(self.adb_log.read_text().count("input keyevent 67"), 2)
+        self.adb_log.write_text("")
+        self.action("delete", count=0)  # unchanged: 0 or less still deletes once
+        self.assertEqual(self.adb_log.read_text().count("input keyevent 67"), 1)
+
+    def test_ios_delete_count_is_bounded(self):
+        with patch.object(controller, "mobile") as mobile:
+            with self.assertRaises(controller.ApiError) as caught:
+                controller.do_action("00008030-ABCDEF", "delete", {"count": 10 ** 9})
+        self.assertEqual(caught.exception.status, 400)
+        mobile.assert_not_called()
+
+    def test_ios_swipe_accepts_a_numeric_string_duration(self):
+        # validate_action lets "400" through as an integer; iOS used to crash on it.
+        sent = []
+        with patch.object(controller, "get_session", return_value="S"), \
+                patch.object(controller, "px_to_pt", side_effect=lambda u, x, y: (int(x), int(y))), \
+                patch.object(controller, "http_json",
+                             side_effect=lambda m, u, body=None, **k: sent.append(body) or {}):
+            self.assertEqual(controller.do_action(
+                "00008030-ABCDEF", "swipe",
+                {"x1": 1, "y1": 2, "x2": 3, "y2": 4, "duration_ms": "400", "platform": "ios"}),
+                {"ok": True})
+        self.assertEqual(sent[0]["actions"][0]["duration"], 400)
+
     def test_ios_tap_count_is_one_pointer_sequence(self):
         sent = []
         with patch.object(controller, "get_session", return_value="S"), \
